@@ -11,8 +11,11 @@
 
 pub mod flyout;
 pub mod icons;
+pub mod secure_input;
 pub mod state;
 pub mod theme;
+pub mod unlock;
+pub mod widgets;
 
 use std::fs::File;
 use std::sync::{Arc, Mutex};
@@ -34,6 +37,37 @@ use state::{Face, WindowState};
 /// How often the window's timers (a message, a value on show, the
 /// padlock) are looked at.
 const TICK: Duration = Duration::from_millis(250);
+
+/// What a view needs to act: the windows' state, and the worker's
+/// channel for what the state queues.
+#[derive(Clone)]
+pub struct Hub {
+    state: Entity<WindowState>,
+    actions: UnboundedSender<Action>,
+}
+
+impl Hub {
+    pub fn read<'a>(&self, cx: &'a App) -> &'a WindowState {
+        self.state.read(cx)
+    }
+
+    pub fn entity(&self) -> &Entity<WindowState> {
+        &self.state
+    }
+
+    /// Changes the state with `f`, redraws, and sends the worker what `f`
+    /// queued.
+    pub fn act(&self, cx: &mut App, f: impl FnOnce(&mut WindowState)) {
+        let outbox = self.state.update(cx, |state, cx| {
+            f(state);
+            cx.notify();
+            state.take_outbox()
+        });
+        for message in outbox {
+            let _ = self.actions.send(Action::Window(message));
+        }
+    }
+}
 
 /// What reaches the windows' loop.
 pub enum UiEvent {
@@ -132,7 +166,11 @@ pub fn run(start: Start) {
                 }
             })
             .detach();
-            let mut shell = Shell::new(actions, events, icon, state);
+            let hub = Hub {
+                state,
+                actions: actions.clone(),
+            };
+            let mut shell = Shell::new(actions, events, icon, hub);
             cx.spawn(async move |cx| {
                 // Held for as long as the loop runs.
                 let _lock = lock;
@@ -173,7 +211,7 @@ struct Shell {
     /// Light, dark or as the system is, from Settings.
     theme: Theme,
     /// What every window shows.
-    state: Entity<WindowState>,
+    hub: Hub,
 }
 
 impl Shell {
@@ -181,7 +219,7 @@ impl Shell {
         actions: UnboundedSender<Action>,
         events: UnboundedSender<UiEvent>,
         icon: Icon,
-        state: Entity<WindowState>,
+        hub: Hub,
     ) -> Self {
         Self {
             actions,
@@ -196,26 +234,14 @@ impl Shell {
             open_for_worker: false,
             update_line: false,
             theme: Theme::System,
-            state,
+            hub,
         }
     }
 
     /// Hands `message` to the windows' state, and what the state then has
     /// for the tray to the worker.
     fn page(&mut self, message: ToPage, now: Instant, cx: &mut App) {
-        self.state.update(cx, |state, cx| {
-            state.apply(message, now);
-            cx.notify();
-        });
-        self.flush(cx);
-    }
-
-    /// Sends the worker what the windows' state has queued for it.
-    fn flush(&mut self, cx: &mut App) {
-        let outbox = self.state.update(cx, |state, _| state.take_outbox());
-        for message in outbox {
-            let _ = self.actions.send(Action::Window(message));
-        }
+        self.hub.act(cx, |state| state.apply(message, now));
     }
 
     fn handle(&mut self, event: UiEvent, cx: &mut App) {
@@ -295,7 +321,7 @@ impl Shell {
                 flyout: true,
                 active: false,
             } => {
-                self.stays.busy = self.state.read(cx).busy();
+                self.stays.busy = self.hub.read(cx).busy();
                 match self.flyout.blur(now, self.stays) {
                     Blur::Hide => self.close_flyout(cx),
                     // It stays up, but a value it shows does not: the user
@@ -349,7 +375,7 @@ impl Shell {
         };
         cx.activate(true);
         let events = self.events.clone();
-        let state = self.state.clone();
+        let hub = self.hub.clone();
         let opened = cx.open_window(
             WindowOptions {
                 kind: WindowKind::PopUp,
@@ -363,7 +389,7 @@ impl Shell {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| KvWindow::new(true, events, state, window, cx));
+                let view = cx.new(|cx| KvWindow::new(true, events, hub, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
@@ -393,7 +419,7 @@ impl Shell {
             return;
         }
         let events = self.events.clone();
-        let state = self.state.clone();
+        let hub = self.hub.clone();
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -410,7 +436,7 @@ impl Shell {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| KvWindow::new(false, events, state, window, cx));
+                let view = cx.new(|cx| KvWindow::new(false, events, hub, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
@@ -552,10 +578,15 @@ pub fn pointer() -> Rect {
     }
 }
 
-/// kv's window, the flyout or the full one. It draws only its name for now;
-/// the screens come next.
+/// kv's window, the flyout or the full one. The flyout draws only kv's
+/// name for now; the full window draws the unlock screen while kv is
+/// locked. The other screens come next.
 struct KvWindow {
-    state: Entity<WindowState>,
+    flyout: bool,
+    hub: Hub,
+    /// The unlock screen, while kv is locked; dropped once it is not, with
+    /// its passphrase field.
+    unlock: Option<Entity<unlock::UnlockView>>,
     _activation: gpui::Subscription,
     _appearance: gpui::Subscription,
     _redraw: gpui::Subscription,
@@ -565,11 +596,11 @@ impl KvWindow {
     fn new(
         flyout: bool,
         events: UnboundedSender<UiEvent>,
-        state: Entity<WindowState>,
+        hub: Hub,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let redraw = cx.observe(&state, |_, _, cx| cx.notify());
+        let redraw = cx.observe(hub.entity(), |_, _, cx| cx.notify());
         let changed = events.clone();
         let appearance = cx.observe_window_appearance(window, move |_, _, _| {
             let _ = changed.send(UiEvent::Appearance);
@@ -588,7 +619,9 @@ impl KvWindow {
             });
         }
         Self {
-            state,
+            flyout,
+            hub,
+            unlock: None,
             _activation: activation,
             _appearance: appearance,
             _redraw: redraw,
@@ -597,9 +630,19 @@ impl KvWindow {
 }
 
 impl Render for KvWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::current(cx);
-        let face = match self.state.read(cx).face() {
+        let face = self.hub.read(cx).face();
+        if !self.flyout && face == Face::Unlock {
+            let hub = self.hub.clone();
+            let view = self
+                .unlock
+                .get_or_insert_with(|| cx.new(|cx| unlock::UnlockView::new(hub, window, cx)))
+                .clone();
+            return div().size_full().child(view);
+        }
+        self.unlock = None;
+        let face = match face {
             Face::Unlock => "kv is locked",
             Face::App => "kv is unlocked",
         };

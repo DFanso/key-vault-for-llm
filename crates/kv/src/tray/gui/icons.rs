@@ -191,10 +191,15 @@ impl IconNamed for KvIcon {
 
 /// kv's logo, in colour: drawn as an image, not as an icon.
 pub const LOGO: &str = "kv/logo.svg";
+/// The waiting spinner's track and its turning arc.
+pub const RING: &str = "kv/ring.svg";
+pub const ARC: &str = "kv/arc.svg";
 
 /// kv's files by path.
 const FILES: &[(&str, &[u8])] = &[
     ("kv/logo.svg", include_bytes!("../../../assets/logo.svg")),
+    ("kv/ring.svg", include_bytes!("../../../assets/ring.svg")),
+    ("kv/arc.svg", include_bytes!("../../../assets/arc.svg")),
     (
         "kv/icons/app-window.svg",
         include_bytes!("../../../assets/icons/app-window.svg"),
@@ -469,7 +474,9 @@ mod tests {
 
     #[test]
     fn the_logo_loads_and_an_unknown_kv_file_is_none() {
-        assert!(Assets.load(LOGO).unwrap().is_some());
+        for path in [LOGO, RING, ARC] {
+            assert!(Assets.load(path).unwrap().is_some(), "{path}");
+        }
         assert!(Assets.load("kv/icons/nothing.svg").unwrap().is_none());
     }
 
