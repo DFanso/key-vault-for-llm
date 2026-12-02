@@ -56,6 +56,7 @@ jobs:
       - name: Linux, commands that open no window, with and without the GUI libraries
         if: runner.os == 'Linux'
         run: |
+          set +e
           {
             echo "## on the runner, libraries installed"
             for a in --version daemon mcp; do echo "\$ spike $a"; ./target/release/gpui-window-spike $a; echo "exit=$?"; done
@@ -63,7 +64,7 @@ jobs:
               echo "## in a bare $img container (no GUI libraries)"
               for a in --version daemon mcp; do
                 echo "\$ spike $a"
-                docker run --rm -v "$PWD/target/release/gpui-window-spike:/kv:ro" $img /kv $a 2>&1; echo "exit=$?"
+                docker pull -q $img >/dev/null; docker run --rm -v "$PWD/target/release/gpui-window-spike:/kv:ro" $img /kv $a 2>&1; echo "exit=$?"
               done
             done
           } 2>&1 | tee out/headless.txt
