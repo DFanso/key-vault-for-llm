@@ -7,8 +7,10 @@
 //! hide by focus is the same click and must not open it again: kv 1.9's
 //! "recently hidden" guard.
 //!
-//! Linux has no flyout, but the maths is built and tested there too.
-#![cfg_attr(target_os = "linux", allow(dead_code))]
+//! Each platform places with its own half (macOS from the pointer, Windows
+//! from the icon; Linux has no flyout), but all of it is built and tested
+//! everywhere.
+#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 

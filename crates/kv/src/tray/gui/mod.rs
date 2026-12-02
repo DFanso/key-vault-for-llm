@@ -46,6 +46,7 @@ pub enum UiEvent {
     /// The user closed the full window.
     Closed,
     /// The tray icon could not be shown (Linux, from its GTK thread).
+    #[cfg(target_os = "linux")]
     TrayFailed(String),
     /// The worker has stopped.
     Quit,
@@ -247,6 +248,7 @@ impl Shell {
                 self.open_for_worker = false;
                 let _ = self.actions.send(Action::WindowClosed);
             }
+            #[cfg(target_os = "linux")]
             UiEvent::TrayFailed(e) => {
                 eprintln!("kv: cannot show the tray icon: {e}");
                 std::process::exit(1);
