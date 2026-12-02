@@ -28,7 +28,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libxdo-dev xvfb mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libxdo-dev xvfb mesa-vulkan-drivers imagemagick
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           components: rustfmt, clippy
@@ -45,6 +45,13 @@ jobs:
           ldd target/debug/kv | tee /tmp/ldd.txt
           grep -q 'libgtk-3\.so' /tmp/ldd.txt
           grep -q 'libxcb\.so' /tmp/ldd.txt
+      - name: kv tray draws its window under Xvfb
+        # Starts kv tray on a real X server (Xvfb, lavapipe) and checks its
+        # window is drawn (tests/tray_linux_smoke.rs).
+        if: runner.os == 'Linux'
+        env:
+          KV_GUI_SMOKE: "1"
+        run: cargo test -p kv --locked --test tray_linux_smoke -- --ignored
 
   msrv:
     # rust-version in Cargo.toml is a promise; this keeps it.

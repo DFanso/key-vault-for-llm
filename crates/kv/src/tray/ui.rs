@@ -44,6 +44,10 @@ pub fn run(paths: Paths, lock: File, after_update: Option<AfterUpdate>) -> io::R
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    // Plain GNOME shows no tray icons: asked before the runtime goes to the
+    // worker.
+    #[cfg(target_os = "linux")]
+    let shows_icons = gtk_tray::has_watcher(&runtime);
 
     let (actions, inbox) = unbounded_channel();
     let (events, received) = unbounded_channel();
@@ -109,6 +113,16 @@ pub fn run(paths: Paths, lock: File, after_update: Option<AfterUpdate>) -> io::R
     let icon = gtk_tray::start(after_update, events.clone());
     #[cfg(not(target_os = "linux"))]
     let icon = after_update;
+    // Plain GNOME shows no tray icons: with nothing to click, the window
+    // opens at start instead.
+    #[cfg(target_os = "linux")]
+    if !shows_icons {
+        eprintln!(
+            "kv: this desktop shows no tray icons (no StatusNotifierWatcher), so kv tray \
+             opens its window now. On GNOME, the AppIndicator extension adds the tray."
+        );
+        let _ = actions.send(Action::Open(Tab::Home));
+    }
     gui::run(gui::Start {
         actions,
         events,
@@ -157,6 +171,29 @@ pub mod gtk_tray {
 
     use super::{AfterUpdate, Tray, UiEvent, icon_up};
     use crate::tray::model::Model;
+
+    /// The D-Bus name of the tray that shows StatusNotifierItems
+    /// (AppIndicators): KDE, most desktops, GNOME with its extension.
+    pub const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+
+    /// Whether the session bus has a StatusNotifierWatcher, so the icon
+    /// shows somewhere. No session bus, an error, or no answer within two
+    /// seconds all count as no.
+    pub fn has_watcher(runtime: &tokio::runtime::Runtime) -> bool {
+        runtime.block_on(async {
+            let ask = async {
+                let connection = zbus::Connection::session().await.ok()?;
+                let bus = zbus::fdo::DBusProxy::new(&connection).await.ok()?;
+                let name = zbus::names::BusName::try_from(WATCHER).ok()?;
+                bus.name_has_owner(name).await.ok()
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), ask)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false)
+        })
+    }
 
     enum ToGtk {
         Show(Model),

@@ -112,6 +112,10 @@ libc = "0.2"
 # kv tray's icon on Linux runs on a GTK thread of its own (tray-icon's
 # StatusNotifierItem through libayatana-appindicator).
 gtk = "0.18"
+# One NameHasOwner call: is there a tray (StatusNotifierWatcher) to show
+# the icon in? Plain GNOME has none. The zbus notify-rust already uses,
+# with no feature it does not already have.
+zbus = { version = "6.3", default-features = false, features = ["default-rt", "proxy"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }
