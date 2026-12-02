@@ -14,6 +14,7 @@ use gpui_component::Icon;
 use gpui_component::scroll::ScrollableElement;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::audit::AuditView;
 use super::dialogs::{self, RevealView};
 use super::file::FileView;
 use super::form::FormDialog;
@@ -21,6 +22,7 @@ use super::handles::HandlesView;
 use super::icons::{KvIcon, LOGO};
 use super::import::ImportView;
 use super::menu::Intent;
+use super::settings;
 use super::shares::{ShareView, SharesView};
 use super::state::ShareStep;
 use super::state::{Screen, WindowState};
@@ -132,6 +134,8 @@ pub fn dismiss(state: &mut WindowState) {
         state.close_reveal();
     } else if state.form.is_some() {
         state.close_form(true);
+    } else if state.update_dialog.is_some() {
+        state.close_update();
     } else if state.share.is_some() {
         state.close_share();
     } else if state.import.is_some() {
@@ -154,6 +158,7 @@ pub struct AppView {
     form: Option<(FormView, Entity<FormDialog>)>,
     reveal: Option<Entity<RevealView>>,
     shares: Entity<SharesView>,
+    audit: Entity<AuditView>,
     /// The share dialog on show, and its step.
     share: Option<(ShareStep, Entity<ShareView>)>,
     import: Option<Entity<ImportView>>,
@@ -177,6 +182,10 @@ impl AppView {
             let hub = hub.clone();
             cx.new(|_| SharesView::new(hub))
         };
+        let audit = {
+            let hub = hub.clone();
+            cx.new(|cx| AuditView::new(hub, window, cx))
+        };
         Self {
             hub,
             events,
@@ -188,6 +197,7 @@ impl AppView {
             file: None,
             shares,
             share: None,
+            audit,
         }
     }
 
@@ -423,13 +433,8 @@ impl Render for AppView {
             Screen::Tab(Tab::Approvals) => approvals::render(&self.hub, cx),
             Screen::Tab(Tab::Handles) => self.handles.clone().into_any_element(),
             Screen::Tab(Tab::Shares) => self.shares.clone().into_any_element(),
-            other => div()
-                .pt(px(40.0))
-                .flex()
-                .justify_center()
-                .text_color(p.muted)
-                .child(title(other))
-                .into_any_element(),
+            Screen::Tab(Tab::Audit) => self.audit.clone().into_any_element(),
+            Screen::Settings => settings::render(&self.hub, cx),
         };
 
         let quit = self.hub.clone();
@@ -500,9 +505,11 @@ impl Render for AppView {
         let reveal = self.reveal.clone();
         let import = self.import.clone();
         let share = self.share.as_ref().map(|(_, view)| view.clone());
+        let update = settings::update_dialog(&self.hub, cx);
         let file = self.file.clone();
 
         let (hub, events, handles) = (self.hub.clone(), self.events.clone(), self.handles.clone());
+        let audit = self.audit.clone();
         let own_focus = self.focus.clone();
         div()
             .id("app")
@@ -521,6 +528,10 @@ impl Render for AppView {
                 match pressed {
                     Some(Key::Go(to)) => hub.act(cx, |s| s.go(to)),
                     Some(Key::Dismiss) => hub.act(cx, dismiss),
+                    // On the Audit log, its search; anywhere else, Handles'.
+                    Some(Key::Find) if hub.read(cx).screen == Screen::Tab(Tab::Audit) => {
+                        audit.update(cx, |view, cx| view.focus_search(window, cx));
+                    }
                     Some(Key::Find) => {
                         hub.act(cx, |s| s.go(Screen::Tab(Tab::Handles)));
                         handles.update(cx, |view, cx| view.focus_find(window, cx));
@@ -554,6 +565,7 @@ impl Render for AppView {
             .children(toast)
             .children(form)
             .children(share)
+            .children(update)
             .children(import)
             .children(file)
             .children(reveal)

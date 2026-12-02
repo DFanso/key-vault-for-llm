@@ -1,23 +1,159 @@
 //! The login item that starts `kv tray`: a LaunchAgent on macOS, a value
-//! under the Run key on Windows. kv only writes or removes it; it takes
-//! effect at the next login.
+//! under the Run key on Windows, an XDG autostart entry on Linux. kv only
+//! writes or removes it; it takes effect at the next login.
 
+#[cfg(target_os = "linux")]
+pub use linux::*;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 #[cfg(windows)]
 pub use windows::*;
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn is_on() -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn set(_on: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "kv tray runs on macOS and Windows only",
+        "kv tray runs on macOS, Windows and Linux only",
     ))
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    const FILE: &str = "kv-tray.desktop";
+
+    /// Where autostart entries live: `$XDG_CONFIG_HOME/autostart`, or
+    /// `~/.config/autostart`.
+    fn autostart_dir() -> Option<PathBuf> {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+            .map(|config| config.join("autostart"))
+    }
+
+    pub fn is_on() -> bool {
+        autostart_dir().is_some_and(|dir| is_on_at(&dir))
+    }
+
+    pub fn set(on: bool) -> io::Result<()> {
+        let dir = autostart_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
+        let update_check = std::env::var("KV_UPDATE_CHECK").ok();
+        set_at(&dir, &std::env::current_exe()?, update_check.as_deref(), on)
+    }
+
+    pub fn entry_path(dir: &Path) -> PathBuf {
+        dir.join(FILE)
+    }
+
+    pub fn is_on_at(dir: &Path) -> bool {
+        entry_path(dir).exists()
+    }
+
+    /// Writes (`on`) or removes the autostart entry in `dir`. With
+    /// `update_check`, the tray it starts gets `KV_UPDATE_CHECK` set to it:
+    /// a login item does not see the shell profile.
+    pub fn set_at(dir: &Path, exe: &Path, update_check: Option<&str>, on: bool) -> io::Result<()> {
+        let path = entry_path(dir);
+        if on {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&path, entry(exe, update_check))
+        } else {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
+        }
+    }
+
+    /// A desktop entry that runs `<exe> tray` at login.
+    pub fn entry(exe: &Path, update_check: Option<&str>) -> String {
+        let mut exec = String::new();
+        if let Some(value) = update_check {
+            exec.push_str(&format!(
+                "env {} ",
+                quote(&format!("KV_UPDATE_CHECK={value}"))
+            ));
+        }
+        exec.push_str(&quote(&exe.to_string_lossy()));
+        exec.push_str(" tray");
+        format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=kv tray\n\
+             Comment=Answers agents' requests for kv's secrets\n\
+             Exec={exec}\n\
+             Terminal=false\n\
+             NoDisplay=true\n\
+             X-GNOME-Autostart-enabled=true\n"
+        )
+    }
+
+    /// One argument of `Exec=`, quoted as the Desktop Entry spec asks:
+    /// in double quotes, with `"`, `` ` ``, `$` and `\` escaped, and `%`
+    /// doubled so it is not a field code. Line breaks cannot be in a
+    /// value, so they become spaces.
+    fn quote(arg: &str) -> String {
+        let mut out = String::from("\"");
+        for c in arg.chars() {
+            match c {
+                // The spec's own escape, then the key-file escape of each
+                // backslash: `"` becomes `\\"`, and `\` four of them.
+                '"' | '`' | '$' => {
+                    out.push_str("\\\\");
+                    out.push(c);
+                }
+                '\\' => out.push_str("\\\\\\\\"),
+                '%' => out.push_str("%%"),
+                '\n' | '\r' => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn on_then_off_then_is_on() {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path().join(".config/autostart");
+            let exe = Path::new("/home/leo/.cargo/bin/kv");
+            assert!(!is_on_at(&dir));
+            set_at(&dir, exe, None, true).unwrap();
+            assert!(is_on_at(&dir));
+            let written = std::fs::read_to_string(entry_path(&dir)).unwrap();
+            assert!(written.starts_with("[Desktop Entry]\n"));
+            assert!(written.contains("\nExec=\"/home/leo/.cargo/bin/kv\" tray\n"));
+            set_at(&dir, exe, None, false).unwrap();
+            assert!(!is_on_at(&dir));
+            // Off when already off is fine.
+            set_at(&dir, exe, None, false).unwrap();
+        }
+
+        #[test]
+        fn the_command_is_quoted_as_the_spec_asks() {
+            let text = entry(Path::new("/opt/my kv/100%/k\"v"), Some("off"));
+            let exec = text.lines().find(|l| l.starts_with("Exec=")).unwrap();
+            let backslash = entry(Path::new("/opt/a\\b"), None);
+            assert!(backslash.contains("Exec=\"/opt/a\\\\\\\\b\" tray"));
+            assert_eq!(
+                exec,
+                "Exec=env \"KV_UPDATE_CHECK=off\" \"/opt/my kv/100%%/k\\\\\"v\" tray"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

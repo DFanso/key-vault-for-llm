@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod approvals;
+pub mod audit;
 #[cfg(not(windows))]
 pub mod copied;
 pub mod dialogs;
@@ -23,6 +24,7 @@ pub mod icons;
 pub mod import;
 pub mod menu;
 pub mod secure_input;
+pub mod settings;
 pub mod shares;
 pub mod state;
 pub mod text;
