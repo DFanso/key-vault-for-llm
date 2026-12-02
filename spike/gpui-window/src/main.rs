@@ -149,32 +149,27 @@ fn main() {
                         cx.new(|cx| Root::new(view, window, cx))
                     },
                 )
-                .map(|_| "ok")
-                .unwrap_or("failed");
+                .map(|handle| {
+                    handle
+                        .update(cx, |_, window, _| format!("ok {:?}", window.bounds()))
+                        .unwrap_or_else(|_| "ok".into())
+                })
+                .unwrap_or_else(|_| "failed".into());
             println!("spike: window-opened {main}");
 
-            // The flyout: a pop-up under the icon, where the platform says
-            // where the icon is.
+            // The flyout: a pop-up beside the icon, opened a few seconds in so
+            // the first screenshot shows the main window alone.
             #[cfg(not(target_os = "linux"))]
-            if let Some(rect) = tray.as_ref().and_then(|t| t.rect()) {
-                let scale = 1.0f32;
-                let origin = point(
-                    px(rect.position.x as f32 / scale),
-                    px((rect.position.y + rect.size.height as f64) as f32 / scale),
-                );
-                let popup = cx.open_window(
-                    WindowOptions {
-                        kind: WindowKind::PopUp,
-                        focus: false,
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin,
-                            size: size(px(260.), px(160.)),
-                        })),
-                        ..Default::default()
-                    },
-                    |_, cx| cx.new(|_| FlyoutStub),
-                );
-                println!("spike: flyout-opened {} at {:?}", popup.is_ok(), origin);
+            let icon_rect = tray.as_ref().and_then(|t| t.rect());
+            #[cfg(not(target_os = "linux"))]
+            {
+                let display = cx.primary_display().map(|d| d.bounds());
+                println!("spike: primary-display {display:?}");
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    let _ = cx.update(|cx| open_flyout(icon_rect, cx));
+                })
+                .detach();
             }
 
             #[cfg(target_os = "macos")]
@@ -200,6 +195,53 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 struct FlyoutStub;
+
+/// Opens the flyout next to the icon: below it when the icon is in the top
+/// half of the screen (macOS menu bar), above it otherwise (Windows
+/// taskbar). The icon's rectangle is in physical pixels; GPUI wants
+/// logical ones.
+#[cfg(not(target_os = "linux"))]
+fn open_flyout(icon: Option<tray_icon::Rect>, cx: &mut App) {
+    let display = cx.primary_display().map(|d| d.bounds());
+    let (w, h) = (px(260.), px(160.));
+    let origin = match (icon, display) {
+        (Some(rect), Some(screen)) => {
+            // Scale from physical to logical with the main window's factor.
+            let scale = cx
+                .windows()
+                .first()
+                .and_then(|w| w.update(cx, |_, window, _| window.scale_factor()).ok())
+                .unwrap_or(1.0);
+            let x = px(rect.position.x as f32 / scale);
+            let top = px(rect.position.y as f32 / scale);
+            let bottom = px((rect.position.y + rect.size.height as f64) as f32 / scale);
+            let y = if top < screen.size.height / 2. { bottom } else { top - h };
+            println!("spike: icon logical x={x:?} top={top:?} bottom={bottom:?} scale={scale}");
+            let max_x = screen.size.width - w;
+            point(if x > max_x { max_x } else { x }, y)
+        }
+        _ => point(px(100.), px(100.)),
+    };
+    let popup = cx.open_window(
+        WindowOptions {
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            focus: true,
+            is_movable: false,
+            is_resizable: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: size(w, h) })),
+            ..Default::default()
+        },
+        |_, cx| cx.new(|_| FlyoutStub),
+    );
+    match popup {
+        Ok(handle) => {
+            let got = handle.update(cx, |_, window, _| window.bounds()).ok();
+            println!("spike: flyout-opened asked {origin:?} {w:?}x{h:?} got {got:?}");
+        }
+        Err(e) => println!("spike: flyout-failed {e}"),
+    }
+}
 
 #[cfg(not(target_os = "linux"))]
 impl Render for FlyoutStub {
