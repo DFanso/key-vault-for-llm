@@ -475,6 +475,14 @@ impl Desktop for System {
         self.clipboard.copy(text.expose())
     }
 
+    /// The window's loop copies, through GPUI, and clears it after a while.
+    #[cfg(not(windows))]
+    fn copy(&self, text: &kv_core::secret::SecretText) -> io::Result<()> {
+        self.ui
+            .send(UiEvent::Copy(text.clone()))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
     #[cfg(windows)]
     fn clear_copied(&self) {
         self.clipboard.clear_now();

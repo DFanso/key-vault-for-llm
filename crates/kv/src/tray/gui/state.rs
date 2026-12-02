@@ -823,6 +823,17 @@ impl WindowState {
         });
     }
 
+    /// Copy on the value at `index` of the dialog on show: the tray puts
+    /// it on the clipboard and takes it off again after a while.
+    pub fn copy_revealed(&mut self, index: usize) {
+        if let Some(Reveal::Shown { fields, .. }) = &self.reveal
+            && let Some(field) = fields.get(index)
+        {
+            let text = SecretText::new(field.value.expose());
+            self.send(FromPage::Copy { text });
+        }
+    }
+
     /// Closes the dialog that shows a value, and lets the value go.
     pub fn close_reveal(&mut self) {
         self.reveal = None;

@@ -192,10 +192,9 @@ pub enum FromPage {
         #[serde(default)]
         passphrase: Option<SecretText>,
     },
-    /// Put a shown value on the clipboard (its Copy button). Only the
-    /// Windows page sends this: the tray copies the value, keeps it out of
-    /// clipboard history and clears it after a while. The page hears
-    /// `Copied`.
+    /// Put a shown value on the clipboard (its Copy button). The tray
+    /// copies the value and clears it after a while (on Windows it also
+    /// keeps it out of clipboard history). The window hears `Copied`.
     Copy {
         text: SecretText,
     },

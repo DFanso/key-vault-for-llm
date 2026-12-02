@@ -6,20 +6,24 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, img, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, img, px,
 };
 use gpui_component::Icon;
 use gpui_component::scroll::ScrollableElement;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::dialogs::{self, RevealView};
+use super::form::FormDialog;
+use super::handles::HandlesView;
 use super::icons::{KvIcon, LOGO};
 use super::menu::Intent;
 use super::state::{Screen, WindowState};
 use super::theme::{self, size};
 use super::widgets::{self, Button, Look};
 use super::{Hub, UiEvent, approvals, home, text};
+use crate::forms::FormView;
 use crate::tray::window::Tab;
 
 /// Below this many seconds the pill says only how long is left, in amber.
@@ -86,15 +90,27 @@ pub fn look(state: &WindowState) -> Shown {
 pub enum Key {
     Go(Screen),
     Hide,
+    /// Esc with a dialog or a menu up: the top one closes.
+    Dismiss,
+    /// `/`: the find field on Handles.
+    Find,
 }
 
-/// The frame's keys: with a dialog open, the dialog has them.
-pub fn key(state: &WindowState, key: &str, secondary: bool, modified: bool) -> Option<Key> {
-    if state.busy() || state.reveal.is_some() {
-        return None;
-    }
+/// The frame's keys. With a dialog open, Esc closes it and the rest are
+/// the dialog's; `/` is only a key when nothing is being typed into.
+pub fn key(
+    state: &WindowState,
+    key: &str,
+    secondary: bool,
+    modified: bool,
+    typing: bool,
+) -> Option<Key> {
+    let dialog = state.busy() || state.reveal.is_some();
     match key {
+        "escape" if !modified && (dialog || state.row_menu.is_some()) => Some(Key::Dismiss),
+        _ if dialog => None,
         "escape" if !modified => Some(Key::Hide),
+        "/" if !secondary && !typing => Some(Key::Find),
         digit if secondary => {
             let n: usize = digit.parse().ok()?;
             SCREENS.get(n.checked_sub(1)?).copied().map(Key::Go)
@@ -103,11 +119,30 @@ pub fn key(state: &WindowState, key: &str, secondary: bool, modified: bool) -> O
     }
 }
 
+/// Esc with a dialog up: the confirmation, then the value, then the form,
+/// then a row's menu.
+pub fn dismiss(state: &mut WindowState) {
+    if state.confirm.is_some() {
+        state.cancel_confirm();
+    } else if state.reveal.is_some() {
+        state.close_reveal();
+    } else if state.form.is_some() {
+        state.close_form(true);
+    } else {
+        state.close_row_menu();
+    }
+}
+
 /// The frame.
 pub struct AppView {
     hub: Hub,
     events: UnboundedSender<UiEvent>,
     focus: FocusHandle,
+    handles: Entity<HandlesView>,
+    /// The form on show, and the view it was drawn from: a new view is a
+    /// new form.
+    form: Option<(FormView, Entity<FormDialog>)>,
+    reveal: Option<Entity<RevealView>>,
 }
 
 impl AppView {
@@ -119,7 +154,46 @@ impl AppView {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { hub, events, focus }
+        let handles = {
+            let hub = hub.clone();
+            cx.new(|cx| HandlesView::new(hub, window, cx))
+        };
+        Self {
+            hub,
+            events,
+            focus,
+            handles,
+            form: None,
+            reveal: None,
+        }
+    }
+
+    /// The dialogs' views follow the state: made when one opens, dropped
+    /// (with what was typed) when it closes.
+    fn sync_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.hub.read(cx);
+        let wanted = state.form.as_ref().map(|f| f.view.clone());
+        let revealing = state.reveal.is_some();
+        match wanted {
+            Some(view) if self.form.as_ref().is_none_or(|(had, _)| *had != view) => {
+                let hub = self.hub.clone();
+                let shown = view.clone();
+                let dialog = cx.new(|cx| FormDialog::new(hub, shown, window, cx));
+                self.form = Some((view, dialog));
+            }
+            Some(_) => {}
+            None => {
+                if self.form.take().is_some() {
+                    window.focus(&self.focus, cx);
+                }
+            }
+        }
+        if revealing && self.reveal.is_none() {
+            let hub = self.hub.clone();
+            self.reveal = Some(cx.new(|cx| RevealView::new(hub, window, cx)));
+        } else if !revealing && self.reveal.take().is_some() {
+            window.focus(&self.focus, cx);
+        }
     }
 }
 
@@ -130,7 +204,8 @@ impl Focusable for AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_dialogs(window, cx);
         let p = theme::current(cx);
         let state = self.hub.read(cx);
         let shown = look(state);
@@ -291,6 +366,7 @@ impl Render for AppView {
         let body: AnyElement = match screen {
             Screen::Tab(Tab::Home) => home::render(&self.hub, cx),
             Screen::Tab(Tab::Approvals) => approvals::render(&self.hub, cx),
+            Screen::Tab(Tab::Handles) => self.handles.clone().into_any_element(),
             other => div()
                 .pt(px(40.0))
                 .flex()
@@ -358,21 +434,38 @@ impl Render for AppView {
                 ))
         });
 
-        let (hub, events) = (self.hub.clone(), self.events.clone());
+        let confirm = self
+            .hub
+            .read(cx)
+            .confirm
+            .clone()
+            .map(|asked| dialogs::confirm(&self.hub, &asked, cx));
+        let form = self.form.as_ref().map(|(_, dialog)| dialog.clone());
+        let reveal = self.reveal.clone();
+
+        let (hub, events, handles) = (self.hub.clone(), self.events.clone(), self.handles.clone());
+        let own_focus = self.focus.clone();
         div()
             .id("app")
             .track_focus(&self.focus)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let keystroke = &event.keystroke;
                 let secondary = keystroke.modifiers.secondary(cx);
+                let typing = window.focused(cx).is_some() && !own_focus.is_focused(window);
                 let pressed = key(
                     hub.read(cx),
                     &keystroke.key,
                     secondary,
                     keystroke.modifiers.modified(),
+                    typing,
                 );
                 match pressed {
                     Some(Key::Go(to)) => hub.act(cx, |s| s.go(to)),
+                    Some(Key::Dismiss) => hub.act(cx, dismiss),
+                    Some(Key::Find) => {
+                        hub.act(cx, |s| s.go(Screen::Tab(Tab::Handles)));
+                        handles.update(cx, |view, cx| view.focus_find(window, cx));
+                    }
                     Some(Key::Hide) => {
                         let _ = events.send(UiEvent::Intent(Intent::HideWindow));
                     }
@@ -400,6 +493,9 @@ impl Render for AppView {
             )
             .child(foot)
             .children(toast)
+            .children(form)
+            .children(reveal)
+            .children(confirm)
     }
 }
 
@@ -466,24 +562,34 @@ mod tests {
     }
 
     #[test]
-    fn keys_switch_tabs_and_esc_hides_unless_a_dialog_has_them() {
+    fn keys_switch_tabs_and_esc_hides_or_closes_the_dialog() {
         let mut s = unlocked(None);
-        assert_eq!(key(&s, "escape", false, false), Some(Key::Hide));
+        let k = |s: &WindowState, key_name: &str, secondary: bool, typing: bool| {
+            key(s, key_name, secondary, secondary, typing)
+        };
+        assert_eq!(k(&s, "escape", false, false), Some(Key::Hide));
         assert_eq!(
-            key(&s, "2", true, true),
+            k(&s, "2", true, false),
             Some(Key::Go(Screen::Tab(Tab::Approvals)))
         );
-        assert_eq!(key(&s, "6", true, true), Some(Key::Go(Screen::Settings)));
-        assert_eq!(key(&s, "7", true, true), None);
-        assert_eq!(key(&s, "0", true, true), None);
-        assert_eq!(key(&s, "2", false, false), None, "a digit alone is typing");
-        s.confirm = Some(crate::tray::gui::state::Confirm {
-            title: "Remove aws?".into(),
-            text: String::new(),
-            label: "Remove".into(),
-            sends: crate::tray::window::FromPage::Lock,
-        });
-        assert_eq!(key(&s, "escape", false, false), None);
-        assert_eq!(key(&s, "1", true, true), None);
+        assert_eq!(k(&s, "6", true, false), Some(Key::Go(Screen::Settings)));
+        assert_eq!(k(&s, "7", true, false), None);
+        assert_eq!(k(&s, "0", true, false), None);
+        assert_eq!(k(&s, "2", false, false), None, "a digit alone is typing");
+        assert_eq!(k(&s, "/", false, false), Some(Key::Find));
+        assert_eq!(k(&s, "/", false, true), None, "a / typed into a field");
+
+        s.toggle_row_menu("aws");
+        assert_eq!(k(&s, "escape", false, false), Some(Key::Dismiss));
+        dismiss(&mut s);
+        assert_eq!(s.row_menu, None);
+
+        s.confirm_remove("aws");
+        assert_eq!(k(&s, "escape", false, false), Some(Key::Dismiss));
+        assert_eq!(k(&s, "1", true, false), None, "the dialog has the keys");
+        assert_eq!(k(&s, "/", false, false), None);
+        dismiss(&mut s);
+        assert!(s.confirm.is_none());
+        assert!(s.take_outbox().is_empty(), "Esc is Cancel: nothing removed");
     }
 }

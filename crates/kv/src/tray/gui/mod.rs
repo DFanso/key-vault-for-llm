@@ -11,7 +11,12 @@
 
 pub mod app;
 pub mod approvals;
+#[cfg(not(windows))]
+pub mod copied;
+pub mod dialogs;
 pub mod flyout;
+pub mod form;
+pub mod handles;
 pub mod home;
 pub mod icons;
 pub mod menu;
@@ -99,6 +104,10 @@ pub enum UiEvent {
     /// The tray icon could not be shown (Linux, from its GTK thread).
     #[cfg(target_os = "linux")]
     TrayFailed(String),
+    /// Put a shown value on the clipboard (macOS and Linux: Windows
+    /// copies on the worker's side).
+    #[cfg(not(windows))]
+    Copy(kv_core::secret::SecretText),
     /// The worker has stopped.
     Quit,
 }
@@ -219,6 +228,10 @@ struct Shell {
     theme: Theme,
     /// What every window shows.
     hub: Hub,
+    /// The value kv last put on the clipboard, by digest, to take off as
+    /// kv quits.
+    #[cfg(not(windows))]
+    copied: Option<copied::Copied>,
 }
 
 impl Shell {
@@ -242,6 +255,8 @@ impl Shell {
             update_line: false,
             theme: Theme::System,
             hub,
+            #[cfg(not(windows))]
+            copied: None,
         }
     }
 
@@ -376,7 +391,13 @@ impl Shell {
                 eprintln!("kv: cannot show the tray icon: {e}");
                 std::process::exit(1);
             }
+            #[cfg(not(windows))]
+            UiEvent::Copy(text) => self.copied = Some(copied::copy(&text, cx)),
             UiEvent::Quit => {
+                #[cfg(not(windows))]
+                if let Some(was) = self.copied.take() {
+                    copied::clear(was, cx);
+                }
                 self.close_flyout(cx);
                 if let Some(full) = self.full_window.take() {
                     let _ = full.update(cx, |_, window, _| window.remove_window());
