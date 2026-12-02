@@ -53,6 +53,20 @@ jobs:
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: ldd target/release/gpui-window-spike | tee out/ldd.txt
+      - name: Linux, commands that open no window, with and without the GUI libraries
+        if: runner.os == 'Linux'
+        run: |
+          {
+            echo "## on the runner, libraries installed"
+            for a in --version daemon mcp; do echo "\$ spike $a"; ./target/release/gpui-window-spike $a; echo "exit=$?"; done
+            for img in ubuntu:24.04 debian:12-slim; do
+              echo "## in a bare $img container (no GUI libraries)"
+              for a in --version daemon mcp; do
+                echo "\$ spike $a"
+                docker run --rm -v "$PWD/target/release/gpui-window-spike:/kv:ro" $img /kv $a 2>&1; echo "exit=$?"
+              done
+            done
+          } 2>&1 | tee out/headless.txt
       - name: macOS hardened runtime, ad hoc
         if: runner.os == 'macOS'
         run: |

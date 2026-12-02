@@ -92,6 +92,20 @@ fn linux_tray(events: mpsc::Sender<String>) {
 }
 
 fn main() {
+    // Stand-ins for kv's commands that never open a window (`kv --version`,
+    // `kv daemon`, `kv mcp`): they show whether a binary that links the
+    // GUI libraries starts at all where those libraries are missing.
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") => {
+            println!("gpui-window-spike 0.0.0");
+            return;
+        }
+        Some(cmd @ ("daemon" | "mcp")) => {
+            println!("spike: {cmd} would run here, without touching the GUI");
+            return;
+        }
+        _ => {}
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         eprintln!("spike: no desktop session (neither DISPLAY nor WAYLAND_DISPLAY)");
