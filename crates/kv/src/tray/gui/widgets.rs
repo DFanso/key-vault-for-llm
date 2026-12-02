@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Transformation,
@@ -315,4 +316,87 @@ pub fn error_line(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(p.red)
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
+}
+
+/// A tone for chips and icon tiles (`.tone-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Accent,
+    Teal,
+    Amber,
+    Red,
+    Green,
+    Violet,
+    Grey,
+    Fill,
+}
+
+impl Tone {
+    /// Its background and its text colour, and an edge for grey.
+    pub fn colours(self, p: &Palette) -> (gpui::Hsla, gpui::Hsla, Option<gpui::Hsla>) {
+        match self {
+            Tone::Accent => (p.accent_soft.hsla(), p.accent.hsla(), None),
+            Tone::Teal => (p.teal_soft.hsla(), p.teal.hsla(), None),
+            Tone::Amber => (p.amber_soft.hsla(), p.amber.hsla(), None),
+            Tone::Red => (p.red_soft.hsla(), p.red.hsla(), None),
+            Tone::Green => (p.green_soft.hsla(), p.green.hsla(), None),
+            Tone::Violet => (p.violet_soft.hsla(), p.violet.hsla(), None),
+            Tone::Grey => (p.surface_2.hsla(), p.text_2.hsla(), Some(p.line.hsla())),
+            Tone::Fill => (p.accent_fill.hsla(), p.on_accent.hsla(), None),
+        }
+    }
+}
+
+/// An icon on a rounded tile in `tone` (`.stat-icon`). The page draws the
+/// accent, teal, amber and violet tiles neutral: colour is for status.
+pub fn stat_icon(icon: KvIcon, tone: Tone, cx: &App) -> Div {
+    let p = theme::current(cx);
+    let tone = match tone {
+        Tone::Accent | Tone::Teal | Tone::Amber | Tone::Violet => Tone::Grey,
+        other => other,
+    };
+    let (bg, fg, _) = tone.colours(p);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(34.0))
+        .rounded(px(11.0))
+        .bg(bg)
+        .text_color(fg)
+        .child(Icon::new(icon).size(px(18.0)))
+}
+
+/// An on/off switch, drawn only: its row takes the click (`.switch`).
+pub fn switch(on: bool, small: bool, cx: &App) -> Div {
+    let p = theme::current(cx);
+    let (width, height, knob, pad) = if small {
+        (34.0, 20.0, 16.0, 2.0)
+    } else {
+        (46.0, 26.0, 20.0, 3.0)
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .w(px(width))
+        .h(px(height))
+        .p(px(pad))
+        .rounded(size::PILL)
+        .bg(if on { p.accent_fill } else { p.line_strong })
+        .when(on, |s| s.justify_end())
+        .child(
+            div()
+                .size(px(knob))
+                .rounded_full()
+                .bg(gpui::white())
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::black().opacity(0.3),
+                    offset: gpui::point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }]),
+        )
 }

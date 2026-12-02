@@ -9,10 +9,14 @@
 //! window, a normal one. Linux has no flyout: an AppIndicator has no
 //! clicks, so its menu is all there is, and Open kv opens the full window.
 
+pub mod app;
 pub mod flyout;
+pub mod home;
 pub mod icons;
+pub mod menu;
 pub mod secure_input;
 pub mod state;
+pub mod text;
 pub mod theme;
 pub mod unlock;
 pub mod widgets;
@@ -87,6 +91,8 @@ pub enum UiEvent {
     Activated { flyout: bool, active: bool },
     /// The system switched between light and dark.
     Appearance,
+    /// What the flyout asks of the windows.
+    Intent(menu::Intent),
     /// The user closed the full window.
     Closed,
     /// The tray icon could not be shown (Linux, from its GTK thread).
@@ -316,6 +322,24 @@ impl Shell {
                 self.page(*message, now, cx);
             }
             UiEvent::Appearance => theme::apply(self.theme, cx.window_appearance(), cx),
+            UiEvent::Intent(menu::Intent::Hide) => {
+                if self.flyout.is_open() {
+                    self.flyout.hide(now);
+                }
+                self.close_flyout(cx);
+            }
+            UiEvent::Intent(menu::Intent::Expand(tab)) => {
+                if self.flyout.is_open() {
+                    self.flyout.hide(now);
+                }
+                self.close_flyout(cx);
+                self.open_full(cx);
+                if let Some(tab) = tab
+                    && !self.hub.read(cx).locked
+                {
+                    self.hub.act(cx, |state| state.go(state::Screen::Tab(tab)));
+                }
+            }
             UiEvent::Activated { active: true, .. } => self.stays.gained_focus(),
             UiEvent::Activated {
                 flyout: true,
@@ -336,16 +360,15 @@ impl Shell {
                 flyout: false,
                 active: false,
             } => self.page(ToPage::Blurred, now, cx),
+            UiEvent::Intent(menu::Intent::HideWindow) => {
+                if let Some(full) = self.full_window.take() {
+                    let _ = full.update(cx, |_, window, _| window.remove_window());
+                }
+                self.closed(now, cx);
+            }
             UiEvent::Closed => {
                 self.full_window = None;
-                self.page(ToPage::Hidden, now, cx);
-                if self.flyout.is_open() {
-                    self.flyout.hide(now);
-                }
-                self.close_flyout(cx);
-                self.stays = Stays::default();
-                self.open_for_worker = false;
-                let _ = self.actions.send(Action::WindowClosed);
+                self.closed(now, cx);
             }
             #[cfg(target_os = "linux")]
             UiEvent::TrayFailed(e) => {
@@ -365,6 +388,19 @@ impl Shell {
                 cx.quit();
             }
         }
+    }
+
+    /// The full window is gone: a value it showed goes, and the worker
+    /// knows.
+    fn closed(&mut self, now: Instant, cx: &mut App) {
+        self.page(ToPage::Hidden, now, cx);
+        if self.flyout.is_open() {
+            self.flyout.hide(now);
+        }
+        self.close_flyout(cx);
+        self.stays = Stays::default();
+        self.open_for_worker = false;
+        let _ = self.actions.send(Action::WindowClosed);
     }
 
     /// Opens the flyout beside the icon, or again at its new size.
@@ -587,6 +623,11 @@ struct KvWindow {
     /// The unlock screen, while kv is locked; dropped once it is not, with
     /// its passphrase field.
     unlock: Option<Entity<unlock::UnlockView>>,
+    /// The flyout's menu.
+    menu: Option<Entity<menu::MenuView>>,
+    /// The full window's frame, while kv is unlocked.
+    app: Option<Entity<app::AppView>>,
+    events: UnboundedSender<UiEvent>,
     _activation: gpui::Subscription,
     _appearance: gpui::Subscription,
     _redraw: gpui::Subscription,
@@ -612,7 +653,13 @@ impl KvWindow {
                 active: window.is_window_active(),
             });
         });
+        let menu = flyout.then(|| {
+            let hub = hub.clone();
+            let events = events.clone();
+            cx.new(|cx| menu::MenuView::new(hub, events, window, cx))
+        });
         if !flyout {
+            let events = events.clone();
             window.on_window_should_close(cx, move |_, _| {
                 let _ = events.send(UiEvent::Closed);
                 true
@@ -622,6 +669,9 @@ impl KvWindow {
             flyout,
             hub,
             unlock: None,
+            menu,
+            app: None,
+            events,
             _activation: activation,
             _appearance: appearance,
             _redraw: redraw,
@@ -631,9 +681,12 @@ impl KvWindow {
 
 impl Render for KvWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = theme::current(cx);
+        if let Some(menu) = &self.menu {
+            return div().size_full().child(menu.clone());
+        }
         let face = self.hub.read(cx).face();
         if !self.flyout && face == Face::Unlock {
+            self.app = None;
             let hub = self.hub.clone();
             let view = self
                 .unlock
@@ -642,28 +695,14 @@ impl Render for KvWindow {
             return div().size_full().child(view);
         }
         self.unlock = None;
-        let face = match face {
-            Face::Unlock => "kv is locked",
-            Face::App => "kv is unlocked",
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .items_center()
-            .justify_center()
-            .bg(palette.bg)
-            .text_color(palette.text)
-            .text_size(theme::size::TEXT)
-            .child(gpui::img(icons::LOGO).size(px(48.0)))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(gpui_component::Icon::new(icons::KvIcon::Lock).text_color(palette.muted))
-                    .child(face),
-            )
+        if !self.flyout {
+            let (hub, events) = (self.hub.clone(), self.events.clone());
+            let view = self
+                .app
+                .get_or_insert_with(|| cx.new(|cx| app::AppView::new(hub, events, window, cx)))
+                .clone();
+            return div().size_full().child(view);
+        }
+        div().size_full()
     }
 }
