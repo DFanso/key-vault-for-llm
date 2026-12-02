@@ -904,6 +904,27 @@ impl WindowState {
         self.share = None;
     }
 
+    /// Asks first, then forgets record `id` (or cancels a request).
+    pub fn confirm_forget(&mut self, id: &str, title: String, text: String, label: &str) {
+        self.confirm = Some(Confirm {
+            title,
+            text,
+            label: label.to_owned(),
+            sends: FromPage::Forget { id: id.to_owned() },
+        });
+    }
+
+    /// Copy on text the window shows that is not a handle's value: a
+    /// request code or a sealed share. It goes through the tray as a
+    /// value's Copy does.
+    pub fn copy_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.send(FromPage::Copy {
+                text: SecretText::new(text),
+            });
+        }
+    }
+
     pub fn forget(&mut self, id: &str) {
         self.send(FromPage::Forget { id: id.to_owned() });
     }

@@ -222,6 +222,10 @@ pub struct RevealView {
     copied: Option<(usize, Instant)>,
     /// The passphrase field has had the cursor put in it since it showed.
     placed: bool,
+    /// Takes the keyboard once the value shows, whose passphrase field is
+    /// gone, so Esc still reaches the frame.
+    focus: gpui::FocusHandle,
+    shown_focused: bool,
 }
 
 impl RevealView {
@@ -235,6 +239,8 @@ impl RevealView {
             secure: None,
             copied: None,
             placed: false,
+            focus: cx.focus_handle(),
+            shown_focused: false,
         }
     }
 
@@ -301,6 +307,13 @@ impl Render for RevealView {
             self.pass.update(cx, |field, cx| field.focus(window, cx));
         } else if !asks_passphrase {
             self.placed = false;
+        }
+        let showing = matches!(&shown, RevealShown::Shown { .. });
+        if showing && !self.shown_focused {
+            self.shown_focused = true;
+            window.focus(&self.focus, cx);
+        } else if !showing {
+            self.shown_focused = false;
         }
         if self
             .copied
@@ -401,7 +414,8 @@ impl Render for RevealView {
             } => {
                 let copied = self.copied.map(|(index, _)| index);
                 let this = cx.entity().downgrade();
-                over("reveal", 460.0, cx, |mut card| {
+                let focus = self.focus.clone();
+                div().track_focus(&focus).child(over("reveal", 460.0, cx, |mut card| {
                     card = card.child(head(handle, None, cx)).child(
                         div()
                             .flex()
@@ -527,7 +541,8 @@ impl Render for RevealView {
                             .build(cx),
                     );
                     card.child(buttons)
-                })
+                }))
+                .into_any_element()
             }
         }
     }

@@ -23,6 +23,7 @@ pub mod icons;
 pub mod import;
 pub mod menu;
 pub mod secure_input;
+pub mod shares;
 pub mod state;
 pub mod text;
 pub mod theme;

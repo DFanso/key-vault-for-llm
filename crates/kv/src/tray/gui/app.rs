@@ -21,6 +21,8 @@ use super::handles::HandlesView;
 use super::icons::{KvIcon, LOGO};
 use super::import::ImportView;
 use super::menu::Intent;
+use super::shares::{ShareView, SharesView};
+use super::state::ShareStep;
 use super::state::{Screen, WindowState};
 use super::theme::{self, size};
 use super::widgets::{self, Button, Look};
@@ -130,6 +132,8 @@ pub fn dismiss(state: &mut WindowState) {
         state.close_reveal();
     } else if state.form.is_some() {
         state.close_form(true);
+    } else if state.share.is_some() {
+        state.close_share();
     } else if state.import.is_some() {
         state.close_import(true);
     } else if state.file.is_some() {
@@ -149,6 +153,9 @@ pub struct AppView {
     /// new form.
     form: Option<(FormView, Entity<FormDialog>)>,
     reveal: Option<Entity<RevealView>>,
+    shares: Entity<SharesView>,
+    /// The share dialog on show, and its step.
+    share: Option<(ShareStep, Entity<ShareView>)>,
     import: Option<Entity<ImportView>>,
     file: Option<Entity<FileView>>,
 }
@@ -166,6 +173,10 @@ impl AppView {
             let hub = hub.clone();
             cx.new(|cx| HandlesView::new(hub, window, cx))
         };
+        let shares = {
+            let hub = hub.clone();
+            cx.new(|_| SharesView::new(hub))
+        };
         Self {
             hub,
             events,
@@ -175,6 +186,8 @@ impl AppView {
             reveal: None,
             import: None,
             file: None,
+            shares,
+            share: None,
         }
     }
 
@@ -185,6 +198,20 @@ impl AppView {
         let wanted = state.form.as_ref().map(|f| f.view.clone());
         let revealing = state.reveal.is_some();
         let (importing, keeping) = (state.import.is_some(), state.file.is_some());
+        let sharing = state.share.as_ref().map(|s| s.step);
+        match sharing {
+            Some(step) if self.share.as_ref().is_none_or(|(had, _)| *had != step) => {
+                let hub = self.hub.clone();
+                let view = cx.new(|cx| ShareView::new(hub, step, window, cx));
+                self.share = Some((step, view));
+            }
+            Some(_) => {}
+            None => {
+                if self.share.take().is_some() {
+                    window.focus(&self.focus, cx);
+                }
+            }
+        }
         match wanted {
             Some(view) if self.form.as_ref().is_none_or(|(had, _)| *had != view) => {
                 let hub = self.hub.clone();
@@ -229,6 +256,11 @@ impl Focusable for AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_dialogs(window, cx);
+        // When what had the keyboard is gone (a dialog's field after its
+        // result shows), the frame takes it, so Esc and the keys still work.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let p = theme::current(cx);
         let state = self.hub.read(cx);
         let shown = look(state);
@@ -390,6 +422,7 @@ impl Render for AppView {
             Screen::Tab(Tab::Home) => home::render(&self.hub, cx),
             Screen::Tab(Tab::Approvals) => approvals::render(&self.hub, cx),
             Screen::Tab(Tab::Handles) => self.handles.clone().into_any_element(),
+            Screen::Tab(Tab::Shares) => self.shares.clone().into_any_element(),
             other => div()
                 .pt(px(40.0))
                 .flex()
@@ -466,6 +499,7 @@ impl Render for AppView {
         let form = self.form.as_ref().map(|(_, dialog)| dialog.clone());
         let reveal = self.reveal.clone();
         let import = self.import.clone();
+        let share = self.share.as_ref().map(|(_, view)| view.clone());
         let file = self.file.clone();
 
         let (hub, events, handles) = (self.hub.clone(), self.events.clone(), self.handles.clone());
@@ -519,6 +553,7 @@ impl Render for AppView {
             .child(foot)
             .children(toast)
             .children(form)
+            .children(share)
             .children(import)
             .children(file)
             .children(reveal)

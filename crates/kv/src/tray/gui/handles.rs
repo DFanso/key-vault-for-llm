@@ -208,15 +208,7 @@ pub fn look(state: &WindowState, filter: &Filter) -> Shown {
         };
     };
     let handles = &overview.handles;
-    let counts = KIND_TABS
-        .iter()
-        .map(|(kind, _)| {
-            handles
-                .iter()
-                .filter(|h| kind.is_none_or(|k| h.kind == k))
-                .count()
-        })
-        .collect();
+    let counts = count_kinds(handles.iter().map(|h| h.kind));
     let query = filter.query.trim().to_lowercase();
     let of_kind: Vec<&HandleInfo> = handles
         .iter()
@@ -372,53 +364,19 @@ impl Render for HandlesView {
         }
 
         // The kinds, as tabs with their counts.
-        let mut tabs = div().flex().flex_wrap().gap(px(4.0));
-        for (index, ((kind, label), count)) in KIND_TABS.iter().zip(&shown.counts).enumerate() {
-            let picked = self.filter.kind == *kind;
-            let this = this.clone();
-            let kind = *kind;
-            let edge = p.line_strong.hsla();
-            tabs = tabs.child(
-                div()
-                    .id(("kind", index))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .min_h(px(30.0))
-                    .px(px(12.0))
-                    .rounded(size::PILL)
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(12.5))
-                    .text_color(if picked { p.text } else { p.text_2 })
-                    .when(*count == 0 && kind.is_some(), |t| t.opacity(0.55))
-                    .when(picked, |t| t.bg(p.surface_2).border_color(edge))
-                    .cursor_pointer()
-                    .when_some(kind, |t, kind| {
-                        t.child(Icon::new(kind_look(kind_name(kind)).0).size(px(14.0)))
-                    })
-                    .child(*label)
-                    .when(*count > 0, |t| {
-                        t.child(
-                            div()
-                                .px(px(6.0))
-                                .rounded(size::PILL)
-                                .bg(p.surface_2)
-                                .text_color(p.muted)
-                                .text_size(px(11.0))
-                                .child(count.to_string()),
-                        )
-                    })
-                    .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |view, cx| {
-                            view.filter.kind = kind;
-                            cx.notify();
-                        });
-                    }),
-            );
-        }
-        screen = screen.child(tabs);
+        let pick_kind = this.clone();
+        screen = screen.child(kind_tabs(
+            "kind",
+            &shown.counts,
+            self.filter.kind,
+            move |kind, cx| {
+                let _ = pick_kind.update(cx, |view, cx| {
+                    view.filter.kind = kind;
+                    cx.notify();
+                });
+            },
+            cx,
+        ));
 
         if let Some(no_match) = shown.no_match {
             return screen
@@ -447,6 +405,73 @@ impl Render for HandlesView {
         }
         screen.child(list).into_any_element()
     }
+}
+
+/// The kinds as tabs, each with how many there are (`.kind-tabs`); a kind
+/// with none is dimmed. `counts` follows `KIND_TABS`.
+pub fn kind_tabs(
+    id: &'static str,
+    counts: &[usize],
+    picked: Option<SecretKind>,
+    on_pick: impl Fn(Option<SecretKind>, &mut App) + Clone + 'static,
+    cx: &App,
+) -> gpui::Div {
+    let p = theme::current(cx);
+    let mut tabs = div().flex().flex_wrap().gap(px(4.0));
+    for (index, ((kind, label), count)) in KIND_TABS.iter().zip(counts).enumerate() {
+        let current = picked == *kind;
+        let kind = *kind;
+        let edge = p.line_strong.hsla();
+        let on_pick = on_pick.clone();
+        tabs = tabs.child(
+            div()
+                .id((id, index))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_h(px(30.0))
+                .px(px(12.0))
+                .rounded(size::PILL)
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
+                .text_color(if current { p.text } else { p.text_2 })
+                .when(*count == 0 && kind.is_some(), |t| t.opacity(0.55))
+                .when(current, |t| t.bg(p.surface_2).border_color(edge))
+                .cursor_pointer()
+                .when_some(kind, |t, kind| {
+                    t.child(Icon::new(kind_look(kind_name(kind)).0).size(px(14.0)))
+                })
+                .child(*label)
+                .when(*count > 0, |t| {
+                    t.child(
+                        div()
+                            .px(px(6.0))
+                            .rounded(size::PILL)
+                            .bg(p.surface_2)
+                            .text_color(p.muted)
+                            .text_size(px(11.0))
+                            .child(count.to_string()),
+                    )
+                })
+                .on_click(move |_, _, cx| on_pick(kind, cx)),
+        );
+    }
+    tabs
+}
+
+/// How many of `kinds` there are for each of `KIND_TABS`.
+pub fn count_kinds(kinds: impl Iterator<Item = SecretKind> + Clone) -> Vec<usize> {
+    KIND_TABS
+        .iter()
+        .map(|(tab, _)| {
+            kinds
+                .clone()
+                .filter(|k| tab.is_none_or(|t| *k == t))
+                .count()
+        })
+        .collect()
 }
 
 fn request_card(hub: &Hub, asked: &Asked, cx: &App) -> AnyElement {
