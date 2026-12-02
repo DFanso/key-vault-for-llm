@@ -11,14 +11,15 @@
 
 pub mod flyout;
 pub mod icons;
+pub mod state;
 pub mod theme;
 
 use std::fs::File;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Context, IntoElement, ParentElement, Render, Styled, Window,
+    App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, px, size,
 };
 use gpui_component::Root;
@@ -28,6 +29,11 @@ use super::model::{Action, Item, Model};
 use super::window::{Stays, Theme, ToPage};
 use crate::notify;
 use flyout::{Blur, Click, FlyoutState, Rect};
+use state::{Face, WindowState};
+
+/// How often the window's timers (a message, a value on show, the
+/// padlock) are looked at.
+const TICK: Duration = Duration::from_millis(250);
 
 /// What reaches the windows' loop.
 pub enum UiEvent {
@@ -111,7 +117,22 @@ pub fn run(start: Start) {
                     std::process::exit(1);
                 }
             };
-            let mut shell = Shell::new(actions, events, icon);
+            let state = cx.new(|_| WindowState::default());
+            let ticking = state.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    cx.update(|cx| {
+                        ticking.update(cx, |state, cx| {
+                            if state.tick(Instant::now()) {
+                                cx.notify();
+                            }
+                        })
+                    });
+                }
+            })
+            .detach();
+            let mut shell = Shell::new(actions, events, icon, state);
             cx.spawn(async move |cx| {
                 // Held for as long as the loop runs.
                 let _lock = lock;
@@ -151,10 +172,17 @@ struct Shell {
     update_line: bool,
     /// Light, dark or as the system is, from Settings.
     theme: Theme,
+    /// What every window shows.
+    state: Entity<WindowState>,
 }
 
 impl Shell {
-    fn new(actions: UnboundedSender<Action>, events: UnboundedSender<UiEvent>, icon: Icon) -> Self {
+    fn new(
+        actions: UnboundedSender<Action>,
+        events: UnboundedSender<UiEvent>,
+        icon: Icon,
+        state: Entity<WindowState>,
+    ) -> Self {
         Self {
             actions,
             events,
@@ -168,6 +196,25 @@ impl Shell {
             open_for_worker: false,
             update_line: false,
             theme: Theme::System,
+            state,
+        }
+    }
+
+    /// Hands `message` to the windows' state, and what the state then has
+    /// for the tray to the worker.
+    fn page(&mut self, message: ToPage, now: Instant, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.apply(message, now);
+            cx.notify();
+        });
+        self.flush(cx);
+    }
+
+    /// Sends the worker what the windows' state has queued for it.
+    fn flush(&mut self, cx: &mut App) {
+        let outbox = self.state.update(cx, |state, _| state.take_outbox());
+        for message in outbox {
+            let _ = self.actions.send(Action::Window(message));
         }
     }
 
@@ -240,22 +287,32 @@ impl Shell {
                     }
                     self.stays.prompting = *waiting_for_device;
                 }
+                self.page(*message, now, cx);
             }
             UiEvent::Appearance => theme::apply(self.theme, cx.window_appearance(), cx),
             UiEvent::Activated { active: true, .. } => self.stays.gained_focus(),
             UiEvent::Activated {
                 flyout: true,
                 active: false,
-            } => match self.flyout.blur(now, self.stays) {
-                Blur::Hide => self.close_flyout(cx),
-                Blur::Stay | Blur::Nothing => {}
-            },
+            } => {
+                self.stays.busy = self.state.read(cx).busy();
+                match self.flyout.blur(now, self.stays) {
+                    Blur::Hide => self.close_flyout(cx),
+                    // It stays up, but a value it shows does not: the user
+                    // has gone to something else.
+                    Blur::Stay => self.page(ToPage::Blurred, now, cx),
+                    Blur::Nothing => {}
+                }
+            }
+            // The full window stays where the user put it, but a value on
+            // show goes when they leave it.
             UiEvent::Activated {
                 flyout: false,
                 active: false,
-            } => {}
+            } => self.page(ToPage::Blurred, now, cx),
             UiEvent::Closed => {
                 self.full_window = None;
+                self.page(ToPage::Hidden, now, cx);
                 if self.flyout.is_open() {
                     self.flyout.hide(now);
                 }
@@ -292,6 +349,7 @@ impl Shell {
         };
         cx.activate(true);
         let events = self.events.clone();
+        let state = self.state.clone();
         let opened = cx.open_window(
             WindowOptions {
                 kind: WindowKind::PopUp,
@@ -305,7 +363,7 @@ impl Shell {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| KvWindow::new(true, events, window, cx));
+                let view = cx.new(|cx| KvWindow::new(true, events, state, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
@@ -335,6 +393,7 @@ impl Shell {
             return;
         }
         let events = self.events.clone();
+        let state = self.state.clone();
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -351,7 +410,7 @@ impl Shell {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| KvWindow::new(false, events, window, cx));
+                let view = cx.new(|cx| KvWindow::new(false, events, state, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
@@ -496,17 +555,21 @@ pub fn pointer() -> Rect {
 /// kv's window, the flyout or the full one. It draws only its name for now;
 /// the screens come next.
 struct KvWindow {
+    state: Entity<WindowState>,
     _activation: gpui::Subscription,
     _appearance: gpui::Subscription,
+    _redraw: gpui::Subscription,
 }
 
 impl KvWindow {
     fn new(
         flyout: bool,
         events: UnboundedSender<UiEvent>,
+        state: Entity<WindowState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let redraw = cx.observe(&state, |_, _, cx| cx.notify());
         let changed = events.clone();
         let appearance = cx.observe_window_appearance(window, move |_, _, _| {
             let _ = changed.send(UiEvent::Appearance);
@@ -525,8 +588,10 @@ impl KvWindow {
             });
         }
         Self {
+            state,
             _activation: activation,
             _appearance: appearance,
+            _redraw: redraw,
         }
     }
 }
@@ -534,6 +599,10 @@ impl KvWindow {
 impl Render for KvWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::current(cx);
+        let face = match self.state.read(cx).face() {
+            Face::Unlock => "kv is locked",
+            Face::App => "kv is unlocked",
+        };
         div()
             .size_full()
             .flex()
@@ -551,7 +620,7 @@ impl Render for KvWindow {
                     .gap_2()
                     .items_center()
                     .child(gpui_component::Icon::new(icons::KvIcon::Lock).text_color(palette.muted))
-                    .child("kv"),
+                    .child(face),
             )
     }
 }
