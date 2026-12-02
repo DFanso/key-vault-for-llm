@@ -1,7 +1,8 @@
 # kv 2.0: kv tray's window in GPUI with gpui-kit (design)
 
 Status: approach approved by Leo on 2026-12-02 (answers in §0), including
-one `kv` binary on Linux. Next is the
+one `kv` binary on Linux. Spike (step 0) done on 2026-12-02; its results
+are in §9.1. Next is the
 spike (§9, step 0); no port work before its results are reported.
 Base: main at 66a6284 (1.9.5). Ships as 2.0.0, after 1.9.6.
 
@@ -473,6 +474,60 @@ Zed's, as we already rely on review for tokio, rustls and the rest.
 6. Screenshots of every screen in light and dark mode next to the 1.9.x
    ones, for macOS and Linux X11 at least, in the PR. README: MSRV, no
    WebView2, Linux tray and its libraries, X11's keyboard caveat.
+
+### 9.1 Spike results (step 0, done 2026-12-02)
+
+What ran:
+- draft PR #99, closed unmerged;
+- `spike/gpui-window` plus its own workflow;
+- gpui-pre =0.3.15, gpui-component =0.12.0 and tray-icon 0.26, built with
+  Rust 1.100;
+- on CI: macos-15, windows-2025, ubuntu-24.04 and ubuntu-24.04-arm;
+- by hand: Leo's MacBook Air M2 (macOS 26, scale 2), and his Arch
+  laptop with Hyprland (Wayland and Xwayland, Waybar's SNI tray).
+
+| Check | Result |
+|---|---|
+| Tray icon and GPUI in one loop, macOS | works: the icon is built on GPUI's main thread, in Accessory mode. The `TrayIcon` must be kept for the life of the app; dropping it removes the status item (the spike's first Mac run dropped it). |
+| The same, Windows | works |
+| The same, Linux | works: the icon on its own GTK thread, events to GPUI through a channel; X11 (Xvfb + lavapipe on CI, Xwayland by hand) and Wayland (Hyprland by hand) |
+| Masked passphrase field | dots on every platform |
+| macOS hardened runtime, ad hoc | `flags=0x10002(adhoc,runtime)`; `codesign --verify --strict` passes; no entitlements |
+| Secure Event Input from kv's own code | turns on and off on macOS |
+| macOS flyout placement | from the pointer at a left click (kv 1.9's `place_on_mac`). tray-icon's rect is wrong before layout and in the menu-bar overflow (negative y on a Retina Mac), so it is not used, as in kv 1.9. Lands centred under the icon. |
+| Windows flyout placement | from the icon's rect, in logical pixels, with no title bar: lands above the taskbar icon |
+| Menu and clicks, macOS | `with_menu_on_left_click(false)`, as kv 1.9: a left click (on the button's Up) opens the flyout, a right click the menu. With the menu on the left button too, its tracking loop swallows the Up. |
+| Raise and reopen | "Open kv…" activates the app (`cx.activate(true)`; an accessory app's windows otherwise open behind) and the window; a closed window is opened again, since its handle ends with it |
+| Linux with no GUI libraries | `--version`, `daemon` and `mcp` stand-ins fail with the loader's `libxcb.so.1` error, exit 127, in bare ubuntu:24.04 and debian:12-slim, on x64 and arm64; they run with the libraries |
+| Release runners | cargo-dist 0.33 builds Linux natively on ubuntu-22.04 and ubuntu-22.04-arm |
+| Sizes (spike alone, stripped) | macOS 17.4 MB / 4.8 MB .xz; Windows 23.2 MB / 8.1 MB zip; Linux x64 37.7 MB / 10.0 MB .xz; arm64 33.6 MB / 8.9 MB .xz |
+
+Carried into the port as known items, each with a test:
+
+1. **The flyout toggles.** A left click while the flyout is open hides it.
+   Clicking the icon blurs the flyout first, so the click after a
+   blur-hide has to be recognised: kv 1.9's "recently hidden" timestamp
+   guard (`ui.rs`, how soon after a hide a click counts as the same
+   click) moves over as it is. Test: a pure state test of the toggle and
+   the guard.
+2. **Tiling Wayland compositors** (Hyprland, sway) tile kv's small windows.
+   GPUI's Wayland backend sets only a minimum size, never a maximum.
+   Every kv window sets `app_id = "kv"`, and the README gives the float
+   rules (Hyprland `windowrulev2 = float, class:^(kv)$`; sway
+   `for_window [app_id="kv"] floating enable`). An upstream patch for
+   non-resizable windows may follow; it does not block.
+3. **GPUI panics where it should return an error** (a Wayland compositor
+   without a seat, seen on headless Weston). `kv tray` checks the display
+   first and reports a failure to start the UI as an error.
+4. **libayatana-appindicator prints a deprecation warning** on every start
+   on Linux. It is harmless, and it is noted in the README.
+5. **Windows foreground rules:** a window opened from the background can
+   stay behind. "Open kv" activates before showing, as on macOS.
+
+Not yet checked by hand, so they are pre-release checks:
+- typing and the tray menu on Linux;
+- Windows on a real desktop;
+- the flyout toggle on macOS after the port.
 
 ## 10. Testing
 
