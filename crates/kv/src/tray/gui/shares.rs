@@ -809,7 +809,12 @@ impl Render for ShareView {
             let (copy, show) = (self.hub.clone(), self.hub.clone());
             let close_done = close.clone();
             let focus = self.focus.clone();
+            // Covers the window, as the overlay in it does.
             return div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
                 .track_focus(&focus)
                 .child(dialogs::over("share", 500.0, cx, |card| {
                     let mut buttons = dialogs::actions().child(

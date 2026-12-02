@@ -86,8 +86,9 @@ enum Command {
     Mcp,
     /// Approve agent requests, see handles and lock the vault in a terminal UI
     Tui,
-    /// Show waiting agent requests in the menu bar (macOS) or the
-    /// notification area (Windows) and answer them from its menu
+    /// Show waiting agent requests in the menu bar (macOS), the
+    /// notification area (Windows) or the desktop's tray (Linux) and answer
+    /// them from its menu
     Tray {
         /// Start kv tray at login, or stop doing so: on or off. Changes the
         /// login item and exits.

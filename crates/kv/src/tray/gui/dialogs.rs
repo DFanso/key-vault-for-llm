@@ -415,7 +415,15 @@ impl Render for RevealView {
                 let copied = self.copied.map(|(index, _)| index);
                 let this = cx.entity().downgrade();
                 let focus = self.focus.clone();
-                div().track_focus(&focus).child(over("reveal", 460.0, cx, |mut card| {
+                // The focus holder covers the window, as the overlay in it does:
+                // an absolute child takes its size from its parent.
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .track_focus(&focus)
+                    .child(over("reveal", 460.0, cx, |mut card| {
                     card = card.child(head(handle, None, cx)).child(
                         div()
                             .flex()
