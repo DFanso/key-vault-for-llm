@@ -1,6 +1,7 @@
 # kv 2.0: kv tray's window in GPUI with gpui-kit (design)
 
-Status: approach approved by Leo on 2026-12-02 (answers in §0). Next is the
+Status: approach approved by Leo on 2026-12-02 (answers in §0), including
+one `kv` binary on Linux. Next is the
 spike (§9, step 0); no port work before its results are reported.
 Base: main at 66a6284 (1.9.5). Ships as 2.0.0, after 1.9.6.
 
@@ -20,35 +21,35 @@ Base: main at 66a6284 (1.9.5). Ships as 2.0.0, after 1.9.6.
    kv 1.9.5's whole release archive is 4.7 to 5.3 MB (macOS, Linux) and
    7.4 MB (Windows). Expect roughly 10 to 14 MB per archive; the spike
    measures it per target.
-4. **Linux is supported: X11 and Wayland, x86_64 and arm64.** The probe
-   results are in §4.5. One packaging decision is open for Leo, and the
-   spike does not wait on it:
+4. **Linux is supported: X11 and Wayland, x86_64 and arm64, as one `kv`
+   binary.** The probe results are in §4.5, and the packaging in §4.6.
+   Leo decided against a separate `kv-tray` binary. Linux ships one `kv`,
+   as macOS and Windows do, and lists the GUI libraries as prerequisites
+   the user installs.
 
-   **Open decision: on Linux the tray and window ship as a second binary,
-   `kv-tray`, in the same archive.** GPUI's Linux backend links `libxcb`,
-   `libxkbcommon`, `libxkbcommon-x11` and `libwayland-client`. The tray
-   icon links GTK 3 and its stack: glib, gdk, cairo, pango, atk. If `kv`
-   linked them, `kv daemon`, `kv mcp` and every other command would fail
-   to start on a server or container without a desktop: the dynamic loader
-   refuses a binary whose libraries are missing. So on Linux:
-   - `kv` stays free of GUI libraries;
-   - `kv tray` runs the `kv-tray` next to it, and says how to install the
-     desktop libraries when they are missing;
-   - macOS and Windows keep the tray inside `kv`, since their GUI
-     libraries are part of the system and Touch ID and the keychain know
-     the `kv` binary.
+   **The consequence, stated plainly:** on Linux every kv command needs
+   those libraries present, headless servers and containers included. That
+   covers `kv daemon`, `kv mcp`, `kv --version` and every other CLI command,
+   not only `kv tray`.
+   - The binary links GTK 3 and its stack (glib, gdk, cairo, pango, atk),
+     `libxcb`, `libxkbcommon`, `libxkbcommon-x11` and `libwayland-client`.
+   - If any of them is missing, kv does not start, and the error comes from
+     the dynamic loader, not from kv. The spike shows it in a bare
+     `debian:12-slim` container:
 
-   The alternative is a single binary that loads every GUI library at run
-   time (dlopen). GTK's Rust bindings don't support that, so it would mean
-   replacing `tray-icon` on Linux. I recommend the second binary.
+     ```text
+     /kv: error while loading shared libraries: libxcb.so.1: cannot open shared object file: No such file or directory
+     ```
+
+     That is exit code 127, before any of kv's code runs.
 
 No decision needed, but Leo should know:
 
 - **The glib alert (GHSA-wrw7-89jp-8q8g, glib 0.18) does not go away, and
   on Linux glib is now really built.** It comes from `tray-icon` through
   `libappindicator` and `muda`, and from `tao`. GPUI and gpui-kit have no
-  tray icon, so `tray-icon` stays. With Linux supported, `kv-tray` links
-  glib 0.18. kv still never calls the affected `VariantStrIter`, so the
+  tray icon, so `tray-icon` stays. With Linux supported, kv links glib
+  0.18 on Linux. kv still never calls the affected `VariantStrIter`, so the
   alert stays not-affected, but it is no longer "not even compiled".
 - **Windows no longer needs WebView2.** GPUI on Windows draws with
   Direct3D 11 (feature level 10.1 or higher), with no software fallback.
@@ -132,8 +133,8 @@ calloop loop over X11 or Wayland on Linux.
   - macOS uses `ActivationPolicy::Accessory` (no Dock icon), and a quit
     mode that keeps running with no window open.
 - **Linux:** `tray-icon` needs GTK's own main loop on the thread that
-  created it, and that thread need not be the main one. So `kv-tray`
-  starts a thread that calls `gtk::init()`, builds the icon and runs
+  created it, and that thread need not be the main one. So `kv tray` on
+  Linux starts a thread that calls `gtk::init()`, builds the icon and runs
   `gtk::main()`. Menu events cross to GPUI through the same kind of
   channel. Shown working in the probe (§4.5).
 - **The worker** keeps its own tokio runtime and thread. Its `Desktop`
@@ -199,7 +200,7 @@ What the probes on this VM (Ubuntu 26.04, x86_64) showed, with gpui-pre
   - Under a headless Weston, which has no input seat, it panicked
     ("Wayland compositor does not provide wl_seat") rather than returning
     an error. A real desktop session always has a seat.
-  - kv must not let GPUI panic. `kv-tray` checks for a display and
+  - kv must not let GPUI panic. `kv tray` checks for a display and
     reports one it can't use as an error, before starting GPUI.
   - Wayland is checked on a real desktop in the spike.
   - The tray icon on Wayland is the same StatusNotifierItem, over D-Bus.
@@ -235,7 +236,8 @@ What the probes on this VM (Ubuntu 26.04, x86_64) showed, with gpui-pre
   bare X11 session.
 - **Notifications:** as today. The daemon posts through D-Bus (notify-rust),
   and the tray takes no outbox on Linux, since it has no buttons.
-- **Libraries `kv-tray` needs at run time** (Debian/Ubuntu names):
+- **Libraries kv needs at run time on Linux** (Debian/Ubuntu names; every
+  kv command needs them, see §0 and §4.6):
   - `libgtk-3-0`;
   - `libayatana-appindicator3-1`, or `libappindicator3-1`;
   - `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcb1`;
@@ -244,11 +246,68 @@ What the probes on this VM (Ubuntu 26.04, x86_64) showed, with gpui-pre
     through Mesa;
   - fontconfig and fonts.
 
-  The README lists them, and `kv tray` names the missing ones.
-- **Build:** the Linux runners install the matching `-dev` packages. For
-  release builds that is cargo-dist's `[dist.dependencies.apt]`. arm64 is
-  built on cargo-dist's arm64 Linux runner; the spike runs `dist plan` to
-  confirm that runner and its packages.
+  The README lists them (§4.6).
+- **Build:** the Linux runners install the matching `-dev` packages (§4.6).
+  cargo-dist 0.33 builds the Linux releases natively, on ubuntu-22.04 and
+  ubuntu-22.04-arm (from the spike's `dist plan`), so no cross-compiling is
+  needed. Both images have the GTK 3, appindicator, xkbcommon and Wayland
+  dev packages. The glibc floor stays 22.04's 2.35.
+
+### 4.6 Linux packaging and prerequisites
+
+- **One binary, `kv`,** in each Linux archive, as today.
+- **Build:** `dist-workspace.toml` gets the build packages, which cargo-dist
+  installs on its Linux runners before building:
+
+  ```toml
+  [dist.dependencies.apt]
+  libgtk-3-dev = "*"
+  libayatana-appindicator3-dev = "*"
+  libxkbcommon-dev = "*"
+  libxkbcommon-x11-dev = "*"
+  libwayland-dev = "*"
+  libfontconfig-dev = "*"
+  libxdo-dev = "*"
+  ```
+
+  CI's ubuntu jobs install the same packages.
+- **Run-time prerequisites, the README.** A "Linux prerequisites" section,
+  linked from Install, with one line for each family:
+
+  ```sh
+  # Debian, Ubuntu
+  sudo apt install libgtk-3-0 libayatana-appindicator3-1 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers fontconfig
+  # Fedora
+  sudo dnf install gtk3 libayatana-appindicator-gtk3 libxkbcommon libxkbcommon-x11 libxcb libwayland-client vulkan-loader mesa-vulkan-drivers fontconfig
+  ```
+
+  Checked on 2026-12-02: the apt line resolves on Ubuntu 22.04, Ubuntu
+  24.04 (where `libgtk-3-0` maps to `libgtk-3-0t64`) and Debian 12, and
+  every dnf name exists on Fedora 45. Most desktop installs have all of
+  these already; servers and containers don't.
+- **Run-time prerequisites, the installer.** cargo-dist can't list them
+  itself. Its `stage = "run"` on a dependency only reaches the Homebrew
+  installer, which kv doesn't ship. Its shell installer has one fixed
+  `install-success-msg`, shown on macOS and Linux alike. So:
+  - the message becomes one line that applies on both: "kv is installed.
+    On Linux, kv needs the desktop libraries listed at <README link>."
+  - Leo picks between that and leaving the installer as it is.
+- **What a missing library looks like:** the dynamic loader's message and
+  exit code 127, for every command (§0). kv can't print anything, because
+  none of its code runs.
+- **Options for a clearer failure, noted, not designed in (Leo asked not
+  to redesign without asking):**
+  - **The installer checks.** Out of reach with cargo-dist's generated
+    installer, beyond the message above.
+  - **Load the GUI libraries lazily.** GPUI's own Linux libraries could be
+    loaded at run time: `xkbcommon`, `x11rb` and `wayland-client` each have
+    a dlopen mode. GTK through `tray-icon` can't: gtk-rs links GTK
+    directly. Without replacing `tray-icon` on Linux, the binary keeps
+    hard links to GTK, so this alone doesn't fix the failure.
+  - **Re-exec a GUI part on demand.** That is the second binary Leo
+    declined.
+
+  None of these is cheap.
 
 ## 5. The window protocol
 
@@ -273,7 +332,7 @@ behaviour has not moved.
 
 | Property | Today | GPUI window |
 |---|---|---|
-| Control-socket peer check (GHSA-xcr2-9r88-r8f2), device-key peer check | in `client` and the worker | unchanged: the window never talks to the daemon. `kv-tray` on Linux uses the same `client`, and the peer check names the daemon for its runtime directory, as for any client. |
+| Control-socket peer check (GHSA-xcr2-9r88-r8f2), device-key peer check | in `client` and the worker | unchanged: the window never talks to the daemon. On Linux, `kv tray` is the same `kv` binary as the daemon, so the peer check works as for every other client. |
 | Agent text shown only as text | `textContent` only; a test bans `innerHTML`, `eval`, inline scripts | GPUI draws strings as text, so there is no markup to inject into. The daemon's `printable` (control, bidi and zero-width characters removed, length cut) still applies. Views cut and wrap long strings at the page's limits (300 for detail, 200 for a body), and a long unbroken string wraps rather than widening the layout. Test: a view-model test with RLO/LRI/ZWJ and 10 kB strings. |
 | Passphrase never echoed | `<input type=password>` | gpui-component `Input`, masked: shows dots (seen on X11 in the probe) and refuses copy and cut while masked. The passphrase field has no "show" toggle. |
 | Passphrase zeroized | `SecretText` after JSON; the webview's process may keep a copy | `SecretText` at once, and the input is cleared. The input keeps its text in a rope and hands out a `SharedString`, neither zeroized: the same exposure as WebKit's copy today, but in the tray process instead of WebKit's content process. The tray process already holds the session token. Noted as a known limit. |
@@ -367,7 +426,7 @@ Zed's, as we already rely on review for tokio, rustls and the rest.
 | GPUI's loop and `tray-icon` together | macOS, Windows | spike first (§9, step 0) |
 | GPUI and the GTK tray thread together | Linux | shown working on X11 in the probe; the spike repeats it on ubuntu-24.04 CI and on a real desktop |
 | GPUI panics where it should return an error (a Wayland compositor without a seat; maybe others) | Linux | check the display before starting GPUI; run GPUI with a panic hook that reports and exits, instead of a silent abort; a spike item |
-| GUI libraries make a binary unstartable without a desktop | Linux | `kv-tray` as a second binary (§0, decision 4) |
+| GUI libraries make kv unstartable without them (every command, servers and containers included) | Linux | Leo's decision: one binary, the libraries as prerequisites (§0, §4.6); README and installer message; options for a clearer failure noted in §4.6 |
 | No tray icon on plain GNOME | Linux | open the window at start; the README names the AppIndicator extension |
 | MSRV tracks the latest stable | all | approved; the `msrv` job tests the pinned floor |
 | macOS build needs Xcode's `metal` tool | macOS runners | the cargo-dist macOS runners have Xcode; checked in the spike |
@@ -403,7 +462,7 @@ Zed's, as we already rely on review for tokio, rustls and the rest.
    Results are reported before step 1, and anything that fails stops the
    work.
 1. The theme tokens, icons, root view, windows and tray wiring. On Linux,
-   the `kv-tray` binary and its GTK thread.
+   the tray's GTK thread and the display check.
 2. Unlock, Home and Approvals.
 3. Handles and the forms through `kv::forms`, import, file handles and
    show value.
@@ -433,10 +492,10 @@ Zed's, as we already rely on review for tokio, rustls and the rest.
   - card buttons send `Decide`;
   - bidi and 10 kB strings render without panics and are cut;
   - the theme switch sends `Theme`.
-- **New Linux smoke test in CI:** `kv-tray` started under Xvfb with
+- **New Linux smoke test in CI:** `kv tray` started under Xvfb with
   lavapipe against a test daemon. It checks that the window maps and
-  renders (a screenshot that is not blank) and that the tray thread
-  starts. Also: `kv` itself has no GUI library in its `ldd` output.
+  renders (a screenshot that is not blank), and that the tray thread
+  starts.
 - **Removed:** the page, CSP and `is_page_url` tests.
 - **By hand** on macOS (Leo), Windows and a Linux desktop: every screen in
   light and dark against the screenshots; Touch ID, Hello and passphrase
@@ -455,14 +514,16 @@ Zed's, as we already rely on review for tokio, rustls and the rest.
 3. An annotated tag on the merge.
 4. release.yml (cargo-dist 0.33) runs. The targets are unchanged
    (aarch64/x86_64 apple-darwin, aarch64/x86_64 linux-gnu, x86_64
-   windows-msvc), but each Linux archive now carries `kv` and `kv-tray`,
-   and the Linux runners install GTK, xkbcommon and Wayland dev packages
+   windows-msvc), and each Linux archive still carries one `kv`. The
+   Linux runners install the GTK, xkbcommon and Wayland dev packages
    through `[dist.dependencies.apt]`.
 5. The prose notes are prepended to the release body.
 
 The notes must say:
 
 - kv's window is drawn by kv itself (no WebView2 on Windows);
-- kv tray now runs on Linux, with the libraries it needs;
+- kv tray now runs on Linux, and **every kv command on Linux needs the
+  desktop libraries** (the apt and dnf lines), servers and containers
+  included;
 - building from source needs the newest stable Rust;
 - the downloads are larger.
