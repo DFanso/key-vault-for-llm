@@ -59,6 +59,8 @@ pub fn kind_look(kind: &str) -> (KvIcon, Tone) {
         "redis" => (KvIcon::Layers, Tone::Red),
         "file" => (KvIcon::File, Tone::Green),
         "login" => (KvIcon::UserRound, Tone::Violet),
+        // The picker's card for importing a .env file.
+        "import" => (KvIcon::FileUp, Tone::Grey),
         _ => (KvIcon::KeyRound, Tone::Accent),
     }
 }

@@ -15,9 +15,11 @@ use gpui_component::scroll::ScrollableElement;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::dialogs::{self, RevealView};
+use super::file::FileView;
 use super::form::FormDialog;
 use super::handles::HandlesView;
 use super::icons::{KvIcon, LOGO};
+use super::import::ImportView;
 use super::menu::Intent;
 use super::state::{Screen, WindowState};
 use super::theme::{self, size};
@@ -128,6 +130,10 @@ pub fn dismiss(state: &mut WindowState) {
         state.close_reveal();
     } else if state.form.is_some() {
         state.close_form(true);
+    } else if state.import.is_some() {
+        state.close_import(true);
+    } else if state.file.is_some() {
+        state.close_file(true);
     } else {
         state.close_row_menu();
     }
@@ -143,6 +149,8 @@ pub struct AppView {
     /// new form.
     form: Option<(FormView, Entity<FormDialog>)>,
     reveal: Option<Entity<RevealView>>,
+    import: Option<Entity<ImportView>>,
+    file: Option<Entity<FileView>>,
 }
 
 impl AppView {
@@ -165,6 +173,8 @@ impl AppView {
             handles,
             form: None,
             reveal: None,
+            import: None,
+            file: None,
         }
     }
 
@@ -174,6 +184,7 @@ impl AppView {
         let state = self.hub.read(cx);
         let wanted = state.form.as_ref().map(|f| f.view.clone());
         let revealing = state.reveal.is_some();
+        let (importing, keeping) = (state.import.is_some(), state.file.is_some());
         match wanted {
             Some(view) if self.form.as_ref().is_none_or(|(had, _)| *had != view) => {
                 let hub = self.hub.clone();
@@ -187,6 +198,18 @@ impl AppView {
                     window.focus(&self.focus, cx);
                 }
             }
+        }
+        if importing && self.import.is_none() {
+            let hub = self.hub.clone();
+            self.import = Some(cx.new(|cx| ImportView::new(hub, window, cx)));
+        } else if !importing && self.import.take().is_some() {
+            window.focus(&self.focus, cx);
+        }
+        if keeping && self.file.is_none() {
+            let hub = self.hub.clone();
+            self.file = Some(cx.new(|cx| FileView::new(hub, window, cx)));
+        } else if !keeping && self.file.take().is_some() {
+            window.focus(&self.focus, cx);
         }
         if revealing && self.reveal.is_none() {
             let hub = self.hub.clone();
@@ -442,6 +465,8 @@ impl Render for AppView {
             .map(|asked| dialogs::confirm(&self.hub, &asked, cx));
         let form = self.form.as_ref().map(|(_, dialog)| dialog.clone());
         let reveal = self.reveal.clone();
+        let import = self.import.clone();
+        let file = self.file.clone();
 
         let (hub, events, handles) = (self.hub.clone(), self.events.clone(), self.handles.clone());
         let own_focus = self.focus.clone();
@@ -494,6 +519,8 @@ impl Render for AppView {
             .child(foot)
             .children(toast)
             .children(form)
+            .children(import)
+            .children(file)
             .children(reveal)
             .children(confirm)
     }

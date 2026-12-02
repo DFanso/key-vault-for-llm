@@ -31,6 +31,7 @@ use super::Hub;
 use super::dialogs;
 use super::handles::kind_look;
 use super::icons::KvIcon;
+use super::import::{self, PickFor};
 use super::secure_input;
 use super::state::WindowState;
 use super::theme::{self, size};
@@ -449,7 +450,33 @@ impl Render for FormDialog {
                         .id("picks")
                         .max_h(px(420.0))
                         .overflow_y_scroll()
-                        .child(picks),
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(picks)
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .text_size(size::SMALL)
+                                .text_color(p.muted)
+                                .child("Or start from a file"),
+                        )
+                        .child(from_file(
+                            &self.hub,
+                            PickFor::File,
+                            "file",
+                            "Give a program a file",
+                            "An SSH key, a certificate or a password list, up to 1 MiB. kv hands it to the programs you allow and never shows it to an agent.",
+                            cx,
+                        ))
+                        .child(from_file(
+                            &self.hub,
+                            PickFor::Import,
+                            "import",
+                            "Import a .env or settings file",
+                            "Its variables become one handle for a program or CLI. You choose which to keep.",
+                            cx,
+                        )),
                 )
             });
         }
@@ -787,6 +814,35 @@ impl FormDialog {
             })
             .into_any_element()
     }
+}
+
+/// One of the picker's cards that start from a file: the form gives way
+/// to the file panel, then to that file's own dialog.
+fn from_file(
+    hub: &Hub,
+    what: PickFor,
+    kind: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let hub = hub.clone();
+    let tile = if what == PickFor::Import {
+        "import"
+    } else {
+        kind
+    };
+    pick(
+        SharedString::from(format!("pick-{kind}")),
+        tile,
+        title.into(),
+        detail.into(),
+        cx,
+    )
+    .on_click(move |_, _, cx| {
+        hub.act(cx, |s| s.close_form(true));
+        import::pick(hub.clone(), what, cx);
+    })
 }
 
 /// A kind's card in the first step (`.pick`).

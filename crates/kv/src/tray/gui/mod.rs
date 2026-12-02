@@ -14,11 +14,13 @@ pub mod approvals;
 #[cfg(not(windows))]
 pub mod copied;
 pub mod dialogs;
+pub mod file;
 pub mod flyout;
 pub mod form;
 pub mod handles;
 pub mod home;
 pub mod icons;
+pub mod import;
 pub mod menu;
 pub mod secure_input;
 pub mod state;

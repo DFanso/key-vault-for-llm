@@ -719,6 +719,12 @@ impl WindowState {
         }
     }
 
+    /// A message from the window itself, such as a file panel that could
+    /// not open: where the tray's messages go.
+    pub fn tell(&mut self, text: String) {
+        self.say(text, None, Instant::now());
+    }
+
     pub fn toggle_row_menu(&mut self, handle: &str) {
         self.row_menu = match &self.row_menu {
             Some(open) if open == handle => None,
