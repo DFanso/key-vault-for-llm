@@ -1,7 +1,6 @@
-//! kv's window, free of the UI: the page the binary carries, and what the
-//! page and the tray say to each other. The page sends JSON that is read
-//! into `FromPage` or dropped; the tray answers with `ToPage`, run in the
-//! page as a call to `kv.receive`.
+//! kv's window, free of the UI: what the window and the tray say to each
+//! other. The window sends `FromPage`; the tray answers with `ToPage`.
+//! Both are plain values passed over channels inside the process.
 
 use std::collections::BTreeMap;
 
@@ -13,47 +12,8 @@ use crate::audit::Entry;
 use crate::forms::FormView;
 use crate::tui::app::ShareDone;
 
-/// What the page may load: its own files, nothing else.
-pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'";
-
-/// Where the page is served from: the `kv` protocol on macOS, and on
-/// Windows the https address WebView2 gives it.
-#[cfg(windows)]
-pub const PAGE_URL: &str = "https://kv.app/index.html";
-#[cfg(not(windows))]
-pub const PAGE_URL: &str = "kv://app/index.html";
-
-#[cfg(windows)]
-const ORIGIN: &str = "https://kv.app/";
-#[cfg(not(windows))]
-const ORIGIN: &str = "kv://app/";
-
-/// Whether `url` is kv's page, the only one whose messages count and the
-/// only one the window may show.
-pub fn is_page_url(url: &str) -> bool {
-    url.starts_with(ORIGIN)
-}
-
-/// One of the page's files.
-pub struct Asset {
-    pub mime: &'static str,
-    pub body: &'static str,
-}
-
-/// The file at `path` under the page's address, if the page has one.
-pub fn asset(path: &str) -> Option<Asset> {
-    let (mime, body) = match path {
-        "/" | "/index.html" => ("text/html", include_str!("page/index.html")),
-        "/app.js" => ("text/javascript", include_str!("page/app.js")),
-        "/app.css" => ("text/css", include_str!("page/app.css")),
-        _ => return None,
-    };
-    Some(Asset { mime, body })
-}
-
-/// The window's tabs. The page has a Settings screen of its own besides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The window's tabs. Settings is a screen of its own besides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     /// What needs the user, the numbers and the latest activity.
     Home,
@@ -73,7 +33,7 @@ pub struct Stays {
     pub prompting: bool,
     /// The system's file panel has, or is about to take, the focus.
     pub picking: bool,
-    /// A form or another dialog is open in the page.
+    /// A form or another dialog is open in the window.
     pub busy: bool,
     /// The user dragged the full window somewhere: it is theirs, and stays
     /// there until they hide it.
@@ -135,9 +95,8 @@ impl Theme {
     }
 }
 
-/// The form the page asks to open.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+/// The form the window asks to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormRequest {
     New,
     /// Fill in an agent's handle request.
@@ -152,12 +111,11 @@ pub enum FormRequest {
     },
 }
 
-/// A message from the page. Passphrases and secret values are `SecretText`
+/// A message from the window. Passphrases and secret values are `SecretText`
 /// from the moment they are read.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FromPage {
-    /// The page has loaded and wants the current state.
+    /// The window has loaded and wants the current state.
     Ready,
     Unlock {
         passphrase: SecretText,
@@ -185,11 +143,10 @@ pub enum FromPage {
         handle: String,
     },
     /// Show the value of any handle. Without `passphrase` the tray asks
-    /// Touch ID or Windows Hello, and the page hears `RevealAsk` if it
+    /// Touch ID or Windows Hello, and the window hears `RevealAsk` if it
     /// cannot; with it, the passphrase stands for the user.
     RevealHandle {
         handle: String,
-        #[serde(default)]
         passphrase: Option<SecretText>,
     },
     /// Put a shown value on the clipboard (its Copy button). The tray
@@ -203,7 +160,7 @@ pub enum FromPage {
         id: String,
     },
     /// A `.env` or JSON settings file the user picked to import. Its values
-    /// stay with the worker; the page hears back only the variables' names.
+    /// stay with the worker; the window hears back only the variables' names.
     ImportFile {
         file_name: String,
         text: SecretText,
@@ -217,7 +174,7 @@ pub enum FromPage {
     /// Drop the import being shown.
     ImportCancel,
     /// Any file the user picked to keep as a `file` handle, as base64. Its
-    /// bytes stay with the worker; the page hears back only what it is.
+    /// bytes stay with the worker; the window hears back only what it is.
     FileRead {
         file_name: String,
         data: SecretText,
@@ -266,13 +223,13 @@ pub enum FromPage {
     /// Grow the small menu into the full window (its Open kv). The window
     /// side takes this one itself.
     Expand,
-    /// Start moving the window: the mouse went down on the page's title
+    /// Start moving the window: the mouse went down on the window's title
     /// bar. The window side takes this one itself.
     Drag,
     /// The system's file panel is about to open and take the focus. The
     /// window side takes this one itself.
     Picking,
-    /// A form or another dialog opened (`on`) or closed in the page. The
+    /// A form or another dialog opened (`on`) or closed in the window. The
     /// window side takes this one itself.
     Busy {
         on: bool,
@@ -288,7 +245,7 @@ pub enum FromPage {
     /// Show the confirmation for the update on offer (the menu's line, or
     /// Settings' button).
     OfferUpdate,
-    /// Check for an update now (Settings). The page hears `UpdateResult`.
+    /// Check for an update now (Settings). The window hears `UpdateResult`.
     CheckUpdates,
     /// Install the update on offer: the user agreed in the confirmation.
     /// Only if it is still `version`, the one the confirmation showed.
@@ -296,19 +253,12 @@ pub enum FromPage {
         version: String,
     },
     /// Open the release notes of the update on offer in the browser. The
-    /// tray opens the address it has itself, never one from the page.
+    /// tray opens the address it has itself, never one from the window.
     OpenNotes,
 }
 
-impl FromPage {
-    /// The message in `json`, or `None` for anything that is not one.
-    pub fn parse(json: &str) -> Option<FromPage> {
-        serde_json::from_str(json).ok()
-    }
-}
-
 /// A variable of a file being imported: its name, never its value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportVar {
     pub name: String,
     /// Whether it changes how a program runs or where it connects.
@@ -317,9 +267,8 @@ pub struct ImportVar {
     pub keep: bool,
 }
 
-/// A message to the page.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// A message to the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToPage {
     /// What a file to import holds, for the user to tick.
     ImportPreview {
@@ -394,13 +343,13 @@ pub enum ToPage {
     Show {
         tab: Tab,
     },
-    /// The window went out of sight: the page puts away a value on show.
+    /// The window went out of sight: the window puts away a value on show.
     Hidden,
     /// The window lost the focus but stays up (a form is open, or the user
-    /// moved it): the page puts away a value on show, as when it hides.
+    /// moved it): the window puts away a value on show, as when it hides.
     Blurred,
     /// The window shows the small menu a click on the tray icon opens
-    /// (`on`), or the full page.
+    /// (`on`), or the full window.
     Menu {
         on: bool,
     },
@@ -452,7 +401,7 @@ pub enum ToPage {
         notes_url: String,
     },
     /// How a check for updates, or an update, went: `kind` says which, so
-    /// the page shows it in Settings or in the confirmation.
+    /// the window shows it in Settings or in the confirmation.
     UpdateResult {
         kind: UpdateKind,
         ok: bool,
@@ -467,20 +416,10 @@ pub enum ToPage {
 }
 
 /// What an `UpdateResult` is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateKind {
     /// A check Settings asked for.
     Check,
     /// An update the confirmation asked for.
     Install,
-}
-
-impl ToPage {
-    /// The script that hands this message to the page. The message is only
-    /// ever JSON data inside the call.
-    pub fn script(&self) -> String {
-        let json = serde_json::to_string(self).expect("a ToPage always serializes");
-        format!("kv.receive({json})")
-    }
 }

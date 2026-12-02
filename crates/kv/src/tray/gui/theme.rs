@@ -1,4 +1,5 @@
-//! kv's look: kv 1.9's colour tokens (`app.css`), light and dark, and the
+//! kv's look: kv 1.9's colour tokens (its page's `app.css`, kept as
+//! `fixtures/app-1.9.css` for the tests), light and dark, and the
 //! sizes its page uses, laid over gpui-component's theme so its widgets
 //! match kv's own elements.
 //!
@@ -371,7 +372,7 @@ mod tests {
     use super::*;
 
     /// kv 1.9's page. It goes in kv 2.0's last step; the values stay here.
-    const APP_CSS: &str = include_str!("../page/app.css");
+    const APP_CSS: &str = include_str!("fixtures/app-1.9.css");
 
     fn block<'a>(css: &'a str, opening: &str) -> &'a str {
         let start = css.find(opening).expect(opening) + opening.len();

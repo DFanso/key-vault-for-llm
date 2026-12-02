@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use kv_core::proto::Verdict;
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSSet, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
@@ -33,8 +35,6 @@ use objc2_user_notifications::{
     UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
-use tao::event::Event;
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::tray::model::Action;
@@ -158,14 +158,11 @@ pub fn run_helper() -> io::Result<()> {
         io::Error::other("kv tray-notices runs only from kv.app, which kv tray starts")
     })?;
     let center = Arc::new(center);
-    #[allow(unused_mut)]
-    let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
-    {
-        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-        // No Dock icon, no app menu.
-        event_loop.set_activation_policy(ActivationPolicy::Accessory);
-    }
-    let proxy = event_loop.create_proxy();
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| io::Error::other("kv tray-notices runs on the main thread"))?;
+    let app = NSApplication::sharedApplication(mtm);
+    // No Dock icon, no app menu.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     {
         let center = center.clone();
         std::thread::spawn(move || {
@@ -178,7 +175,7 @@ pub fn run_helper() -> io::Result<()> {
                 }
             }
             // The tray closed its end: it quit.
-            let _ = proxy.send_event(());
+            std::process::exit(0);
         });
     }
     std::thread::spawn(move || {
@@ -192,12 +189,8 @@ pub fn run_helper() -> io::Result<()> {
             std::thread::sleep(Duration::from_secs(1));
         }
     });
-    event_loop.run(move |event, _, flow| {
-        *flow = match event {
-            Event::UserEvent(()) => ControlFlow::Exit,
-            _ => ControlFlow::Wait,
-        };
-    })
+    app.run();
+    Ok(())
 }
 
 /// Writes `message` to the tray as a line. With the tray gone there is no

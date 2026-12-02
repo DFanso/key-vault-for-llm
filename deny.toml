@@ -49,8 +49,7 @@ ignore = [
 [licenses]
 confidence-threshold = 0.93
 # Permissive licenses, plus MPL-2.0 (file-level copyleft; kv ships those
-# files unmodified: option-ext, and dwrote and cssparser under GPUI and
-# wry). Where a crate offers a choice (self_cell: Apache-2.0 OR GPL-2.0-only)
+# files unmodified: option-ext, and dwrote under GPUI). Where a crate offers a choice (self_cell: Apache-2.0 OR GPL-2.0-only)
 # kv takes the permissive one; GPL itself is not allowed.
 allow = [
     "0BSD",

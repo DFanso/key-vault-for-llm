@@ -1,5 +1,5 @@
-//! kv's controls as its page drew them (`app.css`): pill buttons in their
-//! styles and sizes, segmented choices, the "or" divider and the waiting
+//! kv's controls as kv 1.9's page drew them (`fixtures/app-1.9.css`):
+//! pill buttons in their styles and sizes, segmented choices, the "or" divider and the waiting
 //! spinner. Drawn with GPUI's own elements so they match the page exactly;
 //! text is always plain text, never markup.
 

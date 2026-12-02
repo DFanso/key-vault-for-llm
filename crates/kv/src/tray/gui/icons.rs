@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn the_icons_are_the_pages() {
         // kv 1.9's page. It goes in kv 2.0's last step; the icons stay.
-        let css = include_str!("../page/app.css");
+        let css = include_str!("fixtures/app-1.9.css");
         let mut page: Vec<&str> = css
             .lines()
             .filter_map(|line| line.strip_prefix(".i-"))
