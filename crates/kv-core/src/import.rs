@@ -320,7 +320,7 @@ fn parse_json(text: &str) -> Result<Imported, ImportError> {
     };
     let mut out = Vars::default();
     let mut nulls = 0;
-    for (key, value) in map {
+    for (key, value) in sorted(map) {
         flatten(key, value, &mut out, &mut nulls);
     }
     if nulls > 0 {
@@ -350,11 +350,18 @@ fn parse_json(text: &str) -> Result<Imported, ImportError> {
     })
 }
 
+/// A JSON object's settings in name order. serde_json keeps an object in
+/// name order or in the file's order depending on a feature another crate
+/// in the build may turn on; the variables come out the same either way.
+fn sorted(map: serde_json::Map<String, serde_json::Value>) -> BTreeMap<String, serde_json::Value> {
+    map.into_iter().collect()
+}
+
 fn flatten(name: String, value: serde_json::Value, out: &mut Vars, nulls: &mut usize) {
     use serde_json::Value;
     let text = match value {
         Value::Object(map) => {
-            for (key, value) in map {
+            for (key, value) in sorted(map) {
                 flatten(format!("{name}__{key}"), value, out, nulls);
             }
             return;
