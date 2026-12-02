@@ -143,8 +143,12 @@ fn main() {
             // macOS and Windows: the icon on GPUI's main thread.
             #[cfg(not(target_os = "linux"))]
             let tray = {
+                // As kv 1.9: a left click opens the flyout, the menu is on
+                // the right button. With the menu on the left button too,
+                // its tracking loop swallows the button's Up.
                 let tray = tray_icon::TrayIconBuilder::new()
                     .with_menu(Box::new(menu()))
+                    .with_menu_on_left_click(false)
                     .with_icon(icon())
                     .with_tooltip("kv spike")
                     .build();
@@ -158,30 +162,8 @@ fn main() {
                 std::rc::Rc::new(tray.ok())
             };
 
-            let main = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                            None,
-                            size(px(420.), px(220.)),
-                            cx,
-                        ))),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        let pass = cx.new(|cx| InputState::new(window, cx).masked(true));
-                        pass.update(cx, |state, cx| state.set_value("hunter2", window, cx));
-                        let view = cx.new(|_| Unlock { pass });
-                        cx.new(|cx| Root::new(view, window, cx))
-                    },
-                )
-                .map(|handle| {
-                    handle
-                        .update(cx, |_, window, _| format!("ok {:?}", window.bounds()))
-                        .unwrap_or_else(|_| "ok".into())
-                })
-                .unwrap_or_else(|_| "failed".into());
-            println!("spike: window-opened {main}");
+            let main_window: MainSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            open_main(&main_window, cx);
 
             // The flyout: a pop-up beside the icon, opened a few seconds in so
             // the first screenshot shows the main window alone.
@@ -215,10 +197,27 @@ fn main() {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(100)).await;
                     while let Ok(event) = rx.try_recv() {
-                        println!("spike: {event}");
-                        #[cfg(target_os = "macos")]
-                        if event == "click" {
-                            let _ = cx.update(|cx| open_flyout_mac(cx));
+                        if !event.starts_with("tray-event Move")
+                            && !event.starts_with("tray-event Enter")
+                            && !event.starts_with("tray-event Leave")
+                        {
+                            println!("spike: {event}");
+                        }
+                        match event.as_str() {
+                            #[cfg(target_os = "macos")]
+                            "click" => {
+                                let _ = cx.update(|cx| open_flyout_mac(cx));
+                            }
+                            // "Open kv…": raise the window, or open it again
+                            // if it was closed.
+                            "menu open" => {
+                                let slot = main_window.clone();
+                                let _ = cx.update(|cx| open_main(&slot, cx));
+                            }
+                            "menu quit" => {
+                                let _ = cx.update(|cx| cx.quit());
+                            }
+                            _ => {}
                         }
                     }
                     if started.elapsed() >= Duration::from_secs(seconds) {
@@ -230,6 +229,54 @@ fn main() {
             })
             .detach();
         });
+}
+
+type MainSlot = std::rc::Rc<std::cell::RefCell<Option<WindowHandle<Root>>>>;
+
+/// Brings kv's main window to the front, opening it if there is none: it
+/// was never opened, or the user closed it, which ends its handle. kv runs
+/// as an accessory app on macOS, so the app is activated first, or its
+/// window would open behind the one in front.
+fn open_main(slot: &MainSlot, cx: &mut App) {
+    cx.activate(true);
+    let existing = *slot.borrow();
+    if let Some(handle) = existing
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        println!("spike: main window raised");
+        return;
+    }
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(420.), px(220.)),
+                cx,
+            ))),
+            app_id: Some("kv".into()),
+            focus: true,
+            ..Default::default()
+        },
+        |window, cx| {
+            let pass = cx.new(|cx| InputState::new(window, cx).masked(true));
+            pass.update(cx, |state, cx| state.set_value("hunter2", window, cx));
+            let view = cx.new(|_| Unlock { pass });
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    );
+    match opened {
+        Ok(handle) => {
+            let bounds = handle.update(cx, |_, window, _| {
+                window.activate_window();
+                window.bounds()
+            });
+            println!("spike: window-opened ok {bounds:?}");
+            *slot.borrow_mut() = Some(handle);
+        }
+        Err(e) => println!("spike: window-failed {e}"),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -271,6 +318,7 @@ fn open_flyout_mac(cx: &mut App) {
     let from_top = main.frame().size.height - top;
     let origin = point(px(left as f32), px(from_top as f32));
     println!("spike: click at {at:?} -> flyout at {origin:?}");
+    cx.activate(true);
     let popup = cx.open_window(
         WindowOptions {
             kind: WindowKind::PopUp,
