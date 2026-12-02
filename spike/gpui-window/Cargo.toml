@@ -1,0 +1,24 @@
+# Throwaway spike for the kv 2.0 GPUI window (docs/superpowers/specs/
+# 2026-12-02-kv-gpui-window-design.md, step 0). Not part of kv's workspace;
+# never merged.
+[package]
+name = "gpui-window-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit", "x11", "wayland"] }
+gpui-component = { version = "=0.12.0" }
+tray-icon = "0.26"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

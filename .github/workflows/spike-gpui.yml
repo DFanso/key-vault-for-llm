@@ -1,0 +1,111 @@
+# Throwaway: step 0 of docs/superpowers/specs/2026-12-02-kv-gpui-window-design.md.
+# Builds and runs spike/gpui-window on each platform kv ships for. Never merged.
+name: spike-gpui
+
+on:
+  pull_request:
+    paths:
+      - spike/gpui-window/**
+      - .github/workflows/spike-gpui.yml
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: spike/gpui-window
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: spike/gpui-window
+      - run: rustc --version
+      - name: Linux build and run dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libayatana-appindicator3-dev libwayland-dev libfontconfig-dev libxdo-dev \
+            xvfb xauth mesa-vulkan-drivers libvulkan1 imagemagick
+      - run: cargo build --release --locked
+      - name: Sizes
+        run: |
+          mkdir -p out
+          if [ "$RUNNER_OS" = Windows ]; then b=target/release/gpui-window-spike.exe; else b=target/release/gpui-window-spike; fi
+          ls -l "$b" | tee out/size.txt
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip -mx=9 out/spike.zip "./$b" >/dev/null; ls -l out/spike.zip | tee -a out/size.txt
+          else
+            xz -9 -T0 -c "$b" > out/spike.xz; ls -l out/spike.xz | tee -a out/size.txt
+          fi
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: ldd target/release/gpui-window-spike | tee out/ldd.txt
+      - name: macOS hardened runtime, ad hoc
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - --options runtime target/release/gpui-window-spike
+          codesign --verify --strict --verbose=2 target/release/gpui-window-spike 2>&1 | tee out/codesign.txt
+          codesign --display --verbose=2 target/release/gpui-window-spike 2>&1 | grep -i flags | tee -a out/codesign.txt
+      - name: Run (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          SPIKE_SECONDS=10 ./target/release/gpui-window-spike > out/run.txt 2>&1 &
+          sleep 6; screencapture -x out/screen.png || true; wait || true
+          cat out/run.txt
+      - name: Run (Linux, Xvfb with software Vulkan)
+        if: runner.os == 'Linux'
+        run: |
+          cat > run.sh <<'SH'
+          #!/bin/sh
+          SPIKE_SECONDS=10 ./target/release/gpui-window-spike > out/run.txt 2>&1 &
+          sleep 6; import -window root out/screen.png; wait
+          SH
+          chmod +x run.sh
+          xvfb-run -a -s "-screen 0 1280x800x24" ./run.sh || true
+          cat out/run.txt
+      - name: Run (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:SPIKE_SECONDS = "10"
+          $p = Start-Process -FilePath .\target\release\gpui-window-spike.exe -RedirectStandardOutput out\run.txt -RedirectStandardError out\err.txt -PassThru
+          Start-Sleep -Seconds 6
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+          $bmp.Save("out\screen.png")
+          $p.WaitForExit(20000) | Out-Null
+          Get-Content out\run.txt, out\err.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: spike-${{ matrix.os }}
+          path: spike/gpui-window/out/
+
+  dist-plan:
+    # Which runners cargo-dist 0.33 picks for the Linux targets.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.33.0/cargo-dist-installer.sh | sh
+          dist plan --output-format=json > plan.json
+          python3 -c "import json;p=json.load(open('plan.json'));[print(m.get('targets'),m.get('runner'),m.get('container')) for m in p['ci']['github']['artifacts_matrix']['include']]"
