@@ -492,7 +492,20 @@ fn lock_is_released_when_dropped() {
     let first = update_lock(&s.bin).unwrap();
     assert_eq!(update_lock(&s.bin).unwrap_err(), UpdateError::Busy);
     drop(first);
-    update_lock(&s.bin).unwrap();
+    // Another test in this binary may be starting a process right now: until
+    // it execs, the child holds a copy of every open file, the lock's too,
+    // and with it the lock. So the lock comes free within moments, not at
+    // once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match update_lock(&s.bin) {
+            Ok(_) => break,
+            Err(UpdateError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("the lock stayed taken: {e:?}"),
+        }
+    }
 }
 
 #[cfg(unix)]
