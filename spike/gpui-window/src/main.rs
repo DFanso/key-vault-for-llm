@@ -120,6 +120,15 @@ fn main() {
     let click_tx = tx.clone();
     tray_icon::TrayIconEvent::set_event_handler(Some(move |e: tray_icon::TrayIconEvent| {
         let _ = click_tx.send(format!("tray-event {e:?}"));
+        // A left click, as it ends: where kv opens its flyout.
+        if let tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
+        } = e
+        {
+            let _ = click_tx.send("click".into());
+        }
     }));
     #[cfg(target_os = "linux")]
     linux_tray(tx.clone());
@@ -187,6 +196,9 @@ fn main() {
                     cx.background_executor().timer(Duration::from_secs(4)).await;
                     let icon_rect = tray.as_ref().as_ref().and_then(|t| t.rect());
                     println!("spike: tray rect-at-4s={icon_rect:?}");
+                    // macOS opens its flyout on a click instead, from the
+                    // pointer (see open_flyout_mac), as kv 1.9 does.
+                    #[cfg(not(target_os = "macos"))]
                     let _ = cx.update(|cx| open_flyout(icon_rect, cx));
                 })
                 .detach();
@@ -204,6 +216,10 @@ fn main() {
                     cx.background_executor().timer(Duration::from_millis(100)).await;
                     while let Ok(event) = rx.try_recv() {
                         println!("spike: {event}");
+                        #[cfg(target_os = "macos")]
+                        if event == "click" {
+                            let _ = cx.update(|cx| open_flyout_mac(cx));
+                        }
                     }
                     if started.elapsed() >= Duration::from_secs(seconds) {
                         println!("spike: quitting after {seconds}s");
@@ -218,6 +234,66 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 struct FlyoutStub;
+
+/// macOS: kv 1.9's placement (`webview::place_on_mac`). tray-icon's rect
+/// comes in a mix of scales, so the flyout goes where the pointer is at
+/// the click: centred on it, under the menu bar of the screen it is on,
+/// kept inside that screen's visible area. macOS counts in points from the
+/// bottom left of the main screen; GPUI from the top left.
+#[cfg(target_os = "macos")]
+fn open_flyout_mac(cx: &mut App) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSScreen};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let at = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let on = |screen: &NSScreen| {
+        let f = screen.frame();
+        (f.origin.x..=f.origin.x + f.size.width).contains(&at.x)
+            && (f.origin.y..=f.origin.y + f.size.height).contains(&at.y)
+    };
+    let Some(screen) = screens.iter().find(|s| on(s)).or_else(|| NSScreen::mainScreen(mtm)) else {
+        return;
+    };
+    let Some(main) = screens.iter().next() else {
+        return;
+    };
+    let area = screen.visibleFrame();
+    let (w, h, gap) = (260.0f64, 160.0f64, 4.0f64);
+    let left = (at.x - w / 2.0).clamp(
+        area.origin.x + gap,
+        (area.origin.x + area.size.width - w - gap).max(area.origin.x + gap),
+    );
+    let top = area.origin.y + area.size.height - gap;
+    let from_top = main.frame().size.height - top;
+    let origin = point(px(left as f32), px(from_top as f32));
+    println!("spike: click at {at:?} -> flyout at {origin:?}");
+    let popup = cx.open_window(
+        WindowOptions {
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            focus: true,
+            is_movable: false,
+            is_resizable: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: size(px(w as f32), px(h as f32)),
+            })),
+            ..Default::default()
+        },
+        |_, cx| cx.new(|_| FlyoutStub),
+    );
+    match popup {
+        Ok(handle) => {
+            let got = handle.update(cx, |_, window, _| window.bounds()).ok();
+            println!("spike: flyout-opened (click) got {got:?}");
+        }
+        Err(e) => println!("spike: flyout-failed {e}"),
+    }
+}
 
 /// Opens the flyout next to the icon: below it when the icon is in the top
 /// half of the screen (macOS menu bar), above it otherwise (Windows
