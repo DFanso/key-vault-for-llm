@@ -1,0 +1,25 @@
+name: gpui-snapshot
+
+# The gpui-pre crates are Zed's GPUI, republished by gpui-kit. Whenever the
+# lockfile changes, check every one against the Zed commit it names: only
+# files listed in script/gpui-snapshot-reviewed.txt may differ.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, script/check-gpui-snapshot.py, script/test_check_gpui_snapshot.py, script/gpui-snapshot-reviewed.txt, .github/workflows/gpui-snapshot.yml]
+  pull_request:
+    paths: [Cargo.lock, script/check-gpui-snapshot.py, script/test_check_gpui_snapshot.py, script/gpui-snapshot-reviewed.txt, .github/workflows/gpui-snapshot.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: python3 -I script/test_check_gpui_snapshot.py
+      - run: python3 -I script/check-gpui-snapshot.py --lock Cargo.lock

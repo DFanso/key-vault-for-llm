@@ -74,9 +74,34 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 png = "0.18"
 security-framework = "3"
 
+# kv tray's window, drawn by kv in GPUI with gpui-kit's widgets. Every
+# gpui-kit and gpui-pre crate is pinned exactly and bumped only together, in
+# a PR of its own (docs/superpowers/specs/2026-12-02-kv-gpui-window-design.md
+# §7; script/check-gpui-snapshot.sh). No optional gpui-kit feature.
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-component = { version = "=0.12.0", default-features = false, features = ["gpui-pre"] }
+tray-icon = "0.26"
+
+[target.'cfg(target_os = "macos")'.dependencies.gpui_platform]
+package = "gpui-pre-platform"
+version = "=0.3.15"
+default-features = false
+features = ["font-kit"]
+
+[target.'cfg(windows)'.dependencies.gpui_platform]
+package = "gpui-pre-platform"
+version = "=0.3.15"
+default-features = false
+
+[target.'cfg(target_os = "linux")'.dependencies.gpui_platform]
+package = "gpui-pre-platform"
+version = "=0.3.15"
+default-features = false
+features = ["x11", "wayland"]
+
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tao = "0.37"
-tray-icon = "0.26"
 # kv's window. No default features: they are Linux's, and `devtools` stays
 # off.
 wry = { version = "0.57", default-features = false }
@@ -84,6 +109,9 @@ wry = { version = "0.57", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 # fork for the daemon's listener process (see ipc::bind_with_listener_process).
 libc = "0.2"
+# kv tray's icon on Linux runs on a GTK thread of its own (tray-icon's
+# StatusNotifierItem through libayatana-appindicator).
+gtk = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }

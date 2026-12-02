@@ -1,0 +1,25 @@
+# Files in the gpui-pre crates that differ from the Zed commit they were cut
+# from, each reviewed by hand. script/check-gpui-snapshot.py passes a changed
+# file only if its sha256 is here. On a gpui-pre bump, run the script with
+# --diff, read every diff it prints, and replace these lines in the same
+# commit as the bump.
+#
+# gpui-pre 0.3.15 (zed@a36d4850f3c087bfef8a3552e2e15d72d97efdf4), reviewed
+# 2026-12-02. Every change is one bump-gpui.ts documents and stamps with a
+# "Modified for gpui-pre" header:
+#   gpui src/action.rs           actions! derives use $crate::Action
+#   gpui src/window.rs, a11y.rs  accesskit::Tree renamed TreeInfo (0.25)
+#   gpui_apple build.rs          reads gpui sources from vendor/gpui
+#   gpui_macros                  entry points wrapped to rewrite gpui:: paths
+#                                for the gpui-kit facade (pure token rewrite)
+#   gpui_wgpu                    default_queue dropped, has_srgb_suffix ->
+#                                is_srgb for wgpu 30.0.1
+5cb7de174e0ef0d9e7fde557d4ea9700022bdaddd262deaf5f7e2fc383f5b24d  gpui-pre-apple/build.rs
+005be87f25789db4c391ba3bd8fe2158e10bb24cbbaa1d6948bf3520152b94a4  gpui-pre-macros/src/gpui_macros.rs
+27d34b575898328900202df421af504ae2ae178f549c81373ebc2f0d5cb45d71  gpui-pre-macros/src/gpui_pre_facade_paths.rs
+a0b5dabd02e856d585d41f4c1d41f950ec515de7beba1ba4e94fd8ad2ff52588  gpui-pre-wgpu/src/wgpu_atlas.rs
+0d3ed053a774a7f383c7d51ff3b523b086396e4357fd811c6cf844abf2119e81  gpui-pre-wgpu/src/wgpu_context.rs
+f24a0198e593c877d9a661c908b5193a3a7cfeb67e2e117493525a3909d6ff54  gpui-pre-wgpu/src/wgpu_renderer.rs
+8e94d96072f4703d3bdb2dbd6d99c10e928457829781b2fd610c1ce7ccc206cd  gpui-pre/src/action.rs
+ef4c3edc44bd2adf89e1bbec13fe6263f67306018de75e1f9ebe22ac795b77cf  gpui-pre/src/window.rs
+0be086216bf2f7b3b23103038e8c303247b03626c2fdff782341d45c117d67fd  gpui-pre/src/window/a11y.rs
