@@ -10,6 +10,8 @@
 //! clicks, so its menu is all there is, and Open kv opens the full window.
 
 pub mod flyout;
+pub mod icons;
+pub mod theme;
 
 use std::fs::File;
 use std::sync::{Arc, Mutex};
@@ -19,11 +21,11 @@ use gpui::{
     App, AppContext, Bounds, Context, IntoElement, ParentElement, Render, Styled, Window,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, px, size,
 };
-use gpui_component::{ActiveTheme, Root};
+use gpui_component::Root;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::model::{Action, Item, Model};
-use super::window::{Stays, ToPage};
+use super::window::{Stays, Theme, ToPage};
 use crate::notify;
 use flyout::{Blur, Click, FlyoutState, Rect};
 
@@ -43,6 +45,8 @@ pub enum UiEvent {
     Clicked(Rect),
     /// One of kv's windows gained or lost the focus.
     Activated { flyout: bool, active: bool },
+    /// The system switched between light and dark.
+    Appearance,
     /// The user closed the full window.
     Closed,
     /// The tray icon could not be shown (Linux, from its GTK thread).
@@ -78,12 +82,14 @@ pub struct Start {
 /// Runs GPUI's loop until the tray quits.
 pub fn run(start: Start) {
     gpui_platform::application()
+        .with_assets(icons::Assets)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
             // A menu bar item only: no Dock icon, no app menu.
             #[cfg(target_os = "macos")]
             cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
             gpui_component::init(cx);
+            theme::apply(Theme::System, cx.window_appearance(), cx);
 
             let Start {
                 actions,
@@ -143,6 +149,8 @@ struct Shell {
     /// Whether the menu has a line for an update on offer, which makes the
     /// flyout taller.
     update_line: bool,
+    /// Light, dark or as the system is, from Settings.
+    theme: Theme,
 }
 
 impl Shell {
@@ -159,6 +167,7 @@ impl Shell {
             want_menu: false,
             open_for_worker: false,
             update_line: false,
+            theme: Theme::System,
         }
     }
 
@@ -215,9 +224,15 @@ impl Shell {
             }
             UiEvent::Page(message) => {
                 if let ToPage::State {
-                    waiting_for_device, ..
+                    waiting_for_device,
+                    theme,
+                    ..
                 } = &*message
                 {
+                    if *theme != self.theme {
+                        self.theme = *theme;
+                        theme::apply(self.theme, cx.window_appearance(), cx);
+                    }
                     // The prompt is over: the window takes the focus back,
                     // so a click elsewhere hides the flyout again.
                     if self.stays.prompting && !waiting_for_device {
@@ -226,6 +241,7 @@ impl Shell {
                     self.stays.prompting = *waiting_for_device;
                 }
             }
+            UiEvent::Appearance => theme::apply(self.theme, cx.window_appearance(), cx),
             UiEvent::Activated { active: true, .. } => self.stays.gained_focus(),
             UiEvent::Activated {
                 flyout: true,
@@ -481,6 +497,7 @@ pub fn pointer() -> Rect {
 /// the screens come next.
 struct KvWindow {
     _activation: gpui::Subscription,
+    _appearance: gpui::Subscription,
 }
 
 impl KvWindow {
@@ -490,6 +507,10 @@ impl KvWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let changed = events.clone();
+        let appearance = cx.observe_window_appearance(window, move |_, _, _| {
+            let _ = changed.send(UiEvent::Appearance);
+        });
         let activated = events.clone();
         let activation = cx.observe_window_activation(window, move |_, window, _| {
             let _ = activated.send(UiEvent::Activated {
@@ -505,19 +526,32 @@ impl KvWindow {
         }
         Self {
             _activation: activation,
+            _appearance: appearance,
         }
     }
 }
 
 impl Render for KvWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = theme::current(cx);
         div()
             .size_full()
             .flex()
+            .flex_col()
+            .gap_3()
             .items_center()
             .justify_center()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child("kv")
+            .bg(palette.bg)
+            .text_color(palette.text)
+            .text_size(theme::size::TEXT)
+            .child(gpui::img(icons::LOGO).size(px(48.0)))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(gpui_component::Icon::new(icons::KvIcon::Lock).text_color(palette.muted))
+                    .child("kv"),
+            )
     }
 }

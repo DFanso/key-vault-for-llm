@@ -7,7 +7,7 @@
 pub mod bundle;
 pub mod clipboard;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-mod gui;
+pub mod gui;
 pub mod icon;
 pub mod login;
 pub mod model;
