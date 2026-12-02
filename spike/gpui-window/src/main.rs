@@ -140,10 +140,13 @@ fn main() {
                     .with_tooltip("kv spike")
                     .build();
                 match &tray {
-                    Ok(t) => println!("spike: tray-ready (main thread) rect={:?}", t.rect()),
+                    Ok(t) => println!("spike: tray-ready (main thread) rect-at-build={:?}", t.rect()),
                     Err(e) => println!("spike: tray-failed {e}"),
                 }
-                tray.ok()
+                // Kept for the life of the app: dropping a TrayIcon removes
+                // its status item. (The first spike dropped it when this
+                // callback returned, so the icon never stayed on screen.)
+                std::rc::Rc::new(tray.ok())
             };
 
             let main = cx
@@ -174,13 +177,16 @@ fn main() {
             // The flyout: a pop-up beside the icon, opened a few seconds in so
             // the first screenshot shows the main window alone.
             #[cfg(not(target_os = "linux"))]
-            let icon_rect = tray.as_ref().and_then(|t| t.rect());
-            #[cfg(not(target_os = "linux"))]
             {
                 let display = cx.primary_display().map(|d| d.bounds());
                 println!("spike: primary-display {display:?}");
+                // The icon's place is read when the flyout opens: right after
+                // it is built, macOS has not laid it out yet.
+                let tray = tray.clone();
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(Duration::from_secs(4)).await;
+                    let icon_rect = tray.as_ref().as_ref().and_then(|t| t.rect());
+                    println!("spike: tray rect-at-4s={icon_rect:?}");
                     let _ = cx.update(|cx| open_flyout(icon_rect, cx));
                 })
                 .detach();
@@ -190,6 +196,9 @@ fn main() {
             secure::check();
 
             cx.spawn(async move |cx| {
+                // Holds the icon until the app quits.
+                #[cfg(not(target_os = "linux"))]
+                let _tray = tray;
                 let started = std::time::Instant::now();
                 loop {
                     cx.background_executor().timer(Duration::from_millis(100)).await;
