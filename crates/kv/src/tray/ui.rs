@@ -1,101 +1,61 @@
-//! The tray's main thread: the event loop, the icon, its menu and kv's
-//! window. macOS wants all of them on the main thread, so the daemon side
-//! runs on a thread of its own (`worker`) and sends each new `Model` and
-//! each message for the page here through the event loop; menu clicks and
-//! what the page sends go back to it as `Action`s.
+//! The tray's native side: the icon and its menu, the `System` desktop the
+//! worker talks to, and kv.app's notification helper on macOS. The windows
+//! are GPUI's (`super::gui`), which owns the main thread's loop; the daemon
+//! side runs on a thread of its own (`worker`) and reaches the windows
+//! through `UiEvent`s. Menu clicks go straight back to the worker as
+//! `Action`s.
 //!
-//! A click on the icon opens a small menu beside it, like a flyout (Open
-//! kv, Lock, Start at login, Quit), and a second click hides it again; its
-//! Open kv grows it into kv's full window. The system menu is on the other
-//! button.
+//! macOS and Windows build the icon on GPUI's main thread. On Linux the
+//! icon is an AppIndicator, which needs GTK's own loop: it lives on a
+//! thread that runs `gtk::main`, and models reach it through a channel.
 
 #[cfg(target_os = "macos")]
 mod notices;
-mod webview;
 
 use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use super::gui::{self, UiEvent};
 use super::model::{Action, Edit, IconState, Item, Model, edits};
 #[cfg(target_os = "macos")]
 use super::notices::Notice;
 use super::update::{Release, updated_text};
-use super::window::{Stays, Tab, ToPage};
+use super::window::{Tab, ToPage};
 use super::worker::{Desktop, Worker};
 use super::{AfterUpdate, icon, login};
 use crate::device;
 use crate::notify;
 use crate::paths::Paths;
-use webview::{Anchor, KvWindow};
 
-/// How soon after the window hid a click on the icon is the same click:
-/// the click that took the focus away hid it, so it stays hidden.
-const RECLICK: Duration = Duration::from_millis(400);
-
-/// How long after the window shows a loss of focus does not hide it:
-/// Windows may refuse the window the focus as it appears, and the user has
-/// not clicked elsewhere yet.
-const SETTLE: Duration = Duration::from_millis(600);
-
-enum Message {
-    Show(Model),
-    /// Open kv's window, or bring it to the front. The worker sends the tab
-    /// to the page itself.
-    Open,
-    /// Boxed: the page's state is far larger than the other messages.
-    Page(Box<ToPage>),
-    /// The tray icon was clicked; it is here.
-    Clicked(Anchor),
-    /// The page asked to hide the window.
-    Hide,
-    /// The page's menu asked for the full window.
-    Expand,
-    /// The mouse went down on the page's title bar: move the window.
-    Drag,
-    /// The page is about to open the system's file panel.
-    Picking,
-    /// A dialog opened or closed in the page.
-    Busy(bool),
-    /// The worker has stopped.
-    Quit,
-}
-
-/// Runs the event loop; returns only if it cannot start. `after_update` is
-/// set when an update started this tray: it says what was installed, and
-/// creates the ready file once the icon is up.
+/// Runs the tray until the user quits it; returns only if it cannot start.
+/// `after_update` is set when an update started this tray: it says what was
+/// installed, and creates the ready file once the icon is up.
 pub fn run(paths: Paths, lock: File, after_update: Option<AfterUpdate>) -> io::Result<()> {
     #[cfg(windows)]
     leave_own_console();
+    exit_on_panic();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    #[allow(unused_mut)]
-    let mut event_loop = EventLoopBuilder::<Message>::with_user_event().build();
-    #[cfg(target_os = "macos")]
-    {
-        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-        // A menu bar item only: no Dock icon, no app menu.
-        event_loop.set_activation_policy(ActivationPolicy::Accessory);
-    }
 
-    let (actions, inbox) = tokio::sync::mpsc::unbounded_channel();
+    let (actions, inbox) = unbounded_channel();
+    let (events, received) = unbounded_channel();
     let clicks = actions.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if let Some(action) = Action::from_id(event.id.as_ref()) {
             let _ = clicks.send(action);
         }
     }));
-    let proxy = event_loop.create_proxy();
-    let clicked = proxy.clone();
+    // A left click, as it ends, opens the flyout. An AppIndicator on Linux
+    // sends no clicks: its menu is all there is.
+    let clicked = events.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -107,33 +67,30 @@ pub fn run(paths: Paths, lock: File, after_update: Option<AfterUpdate>) -> io::R
             #[cfg(target_os = "macos")]
             let at = {
                 let _ = rect;
-                webview::pointer()
+                gui::pointer()
             };
             #[cfg(not(target_os = "macos"))]
-            let at = Anchor {
+            let at = gui::flyout::Rect {
                 x: rect.position.x,
                 y: rect.position.y,
                 width: rect.size.width.into(),
                 height: rect.size.height.into(),
             };
-            let _ = clicked.send_event(Message::Clicked(at));
+            let _ = clicked.send(UiEvent::Clicked(at));
         }
     }));
-    let pages = proxy.clone();
     let system = System {
-        proxy: proxy.clone(),
+        ui: events.clone(),
         #[cfg(target_os = "macos")]
         notices: start_helper(&paths, actions.clone()),
         #[cfg(windows)]
         clipboard: super::clipboard::Clipboard::default(),
     };
-    // Said once the icon is up: a tray that fails before that is not the
-    // one the update ends with.
-    let mut after_update = after_update;
     // Held for as long as the tray runs, unless an update hands it to the
     // tray on the new binary.
     let lock = Arc::new(Mutex::new(Some(lock)));
     let updater = Release::new(paths.clone(), lock.clone());
+    let stopped = events.clone();
     std::thread::spawn(move || {
         let worker = Worker::new(
             paths,
@@ -141,236 +98,136 @@ pub fn run(paths: Paths, lock: File, after_update: Option<AfterUpdate>) -> io::R
             system,
             Box::new(updater),
         );
-        let show = proxy.clone();
+        let show = stopped.clone();
         runtime.block_on(worker.run(inbox, move |model| {
-            let _ = show.send_event(Message::Show(model));
+            let _ = show.send(UiEvent::Model(model));
         }));
-        let _ = proxy.send_event(Message::Quit);
+        let _ = stopped.send(UiEvent::Quit);
     });
 
-    let mut tray: Option<Tray> = None;
-    let mut window: Option<KvWindow> = None;
-    // Where the icon was last clicked, which the window opens beside.
-    let mut anchor: Option<Anchor> = None;
-    // When the window last hid, and last showed.
-    let mut hidden_at: Option<Instant> = None;
-    let mut shown_at: Option<Instant> = None;
-    // What keeps the window up when the focus leaves it: a device prompt or
-    // the file panel takes the focus, and a dialog open in the page, or a
-    // window the user moved, is not something to hide.
-    let mut stays = Stays::default();
-    // Whether the window shows the full page, not the small menu.
-    let mut full = false;
-    // A click on the icon asked the worker for the window: it opens as the
-    // menu, not the full window.
-    let mut want_menu = false;
-    // Whether the menu has a line for an update on offer, which makes it
-    // taller.
-    let mut update_line = false;
-    event_loop.run(move |event, target, flow| {
-        // Held for as long as the loop runs.
-        let _ = &lock;
-        *flow = ControlFlow::Wait;
-        match event {
-            Event::NewEvents(StartCause::Init) => match Tray::new() {
-                Ok(created) => {
-                    tray = Some(created);
-                    if let Some(after) = after_update.take() {
-                        // The tray this one replaces quits once it sees
-                        // this.
-                        if let Some(ready) = &after.ready_file {
-                            let _ = std::fs::write(ready, b"");
-                        }
-                        notify::tray(updated_text(&after.version));
-                    }
-                    // The tray is up, so this kv works: what a Windows
-                    // update left of the old one can go.
-                    if let Ok(installed) = crate::update::swap::installed_exe() {
-                        crate::update::swap::clean_old(&installed);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("kv: cannot show the tray icon: {e}");
-                    *flow = ControlFlow::ExitWithCode(1);
-                }
-            },
-            Event::UserEvent(Message::Show(model)) => {
-                let offers = model.menu.iter().any(|item| {
-                    matches!(
-                        item,
-                        Item::Action {
-                            action: Action::OfferUpdate,
-                            ..
-                        }
-                    )
-                });
-                if offers != update_line {
-                    update_line = offers;
-                    if let Some(open) = &window {
-                        open.set_update_line(offers);
-                        // The menu on show takes its new size now.
-                        if open.is_visible() && !full {
-                            open.show_menu(anchor);
-                        }
-                    }
-                }
-                if let Some(tray) = &mut tray {
-                    tray.show(model);
-                }
-            }
-            Event::UserEvent(Message::Clicked(at)) => {
-                anchor = Some(at);
-                let just_hidden = hidden_at.is_some_and(|t| t.elapsed() < RECLICK);
-                match &window {
-                    Some(open) if open.is_visible() => {
-                        open.hide();
-                        hidden_at = Some(Instant::now());
-                        stays.hidden();
-                    }
-                    Some(_) if just_hidden => {}
-                    Some(open) => {
-                        open.show_menu(anchor);
-                        shown_at = Some(Instant::now());
-                        full = false;
-                        stays.shown_as_menu();
-                    }
-                    // The worker opens it, and the page gets its state.
-                    None => {
-                        want_menu = true;
-                        let _ = actions.send(Action::Menu);
-                    }
-                }
-            }
-            Event::UserEvent(Message::Hide) => {
-                if let Some(open) = &window {
-                    open.hide();
-                    hidden_at = Some(Instant::now());
-                    stays.hidden();
-                }
-            }
-            Event::UserEvent(Message::Expand) => {
-                if let Some(open) = &window {
-                    open.expand(anchor);
-                    shown_at = Some(Instant::now());
-                    full = true;
-                }
-            }
-            // Only the full window has a title bar to drag. Once moved it is
-            // the user's: it stays up when they click elsewhere.
-            Event::UserEvent(Message::Drag) => {
-                if full && let Some(open) = &window {
-                    open.drag();
-                    stays.moved = true;
-                }
-            }
-            Event::UserEvent(Message::Picking) => stays.picking = true,
-            Event::UserEvent(Message::Busy(on)) => stays.busy = on,
-            // The file panel closed, or the user came back to the window.
-            Event::WindowEvent {
-                window_id,
-                event: WindowEvent::Focused(true),
-                ..
-            } if window.as_ref().is_some_and(|open| open.id() == window_id) => {
-                stays.gained_focus();
-            }
-            Event::WindowEvent {
-                window_id,
-                event: WindowEvent::Focused(false),
-                ..
-            } if window.as_ref().is_some_and(|open| open.id() == window_id) => {
-                let settling = shown_at.is_some_and(|t| t.elapsed() < SETTLE);
-                if let Some(open) = window.as_ref().filter(|open| open.is_visible()) {
-                    if stays.any() {
-                        // It stays up, but a secret it shows does not: the
-                        // user has gone to something else, and anyone looking
-                        // at their screen sees this window over it.
-                        open.send(&ToPage::Blurred);
-                    } else if !settling {
-                        open.hide();
-                        hidden_at = Some(Instant::now());
-                        stays.hidden();
-                    }
-                }
-            }
-            Event::UserEvent(Message::Open) => match &window {
-                Some(open) => {
-                    if std::mem::take(&mut want_menu) {
-                        open.show_menu(anchor);
-                        full = false;
-                        stays.shown_as_menu();
-                    } else if stays.moved && full && open.is_visible() {
-                        // The user put the window where they want it: it
-                        // comes to the front there, not back to the icon.
-                        open.raise();
-                    } else {
-                        open.show_full(anchor);
-                        full = true;
-                    }
-                    shown_at = Some(Instant::now());
-                }
-                None => {
-                    let menu = std::mem::take(&mut want_menu);
-                    match KvWindow::open(
-                        target,
-                        actions.clone(),
-                        pages.clone(),
-                        anchor,
-                        menu,
-                        update_line,
-                    ) {
-                        Ok(opened) => {
-                            window = Some(opened);
-                            full = !menu;
-                            stays = Stays::default();
-                            shown_at = Some(Instant::now());
-                        }
-                        Err(e) => {
-                            eprintln!("kv: cannot open kv's window: {e}");
-                            notify::tray(no_window(&e));
-                            let _ = actions.send(Action::WindowClosed);
-                        }
-                    }
-                }
-            },
-            Event::UserEvent(Message::Page(message)) => {
-                if let ToPage::State {
-                    waiting_for_device, ..
-                } = &*message
-                {
-                    // The prompt is over: the window takes the focus back,
-                    // so a click elsewhere hides it again.
-                    if stays.prompting
-                        && !waiting_for_device
-                        && let Some(open) = window.as_ref().filter(|open| open.is_visible())
-                    {
-                        open.raise();
-                    }
-                    stays.prompting = *waiting_for_device;
-                }
-                if let Some(open) = &window {
-                    open.send(&message);
-                }
-            }
-            Event::WindowEvent {
-                window_id,
-                event: WindowEvent::CloseRequested,
-                ..
-            } if window.as_ref().is_some_and(|open| open.id() == window_id) => {
-                window = None;
-                stays = Stays::default();
-                let _ = actions.send(Action::WindowClosed);
-            }
-            Event::UserEvent(Message::Quit) => {
-                window = None;
-                tray = None;
-                *flow = ControlFlow::Exit;
-            }
-            _ => {}
-        }
-    })
+    #[cfg(target_os = "linux")]
+    let icon = gtk_tray::start(after_update, events.clone());
+    #[cfg(not(target_os = "linux"))]
+    let icon = after_update;
+    gui::run(gui::Start {
+        actions,
+        events,
+        received,
+        lock,
+        icon,
+    });
+    Ok(())
 }
 
-struct Tray {
+/// A panic anywhere in the tray ends it, with the message on stderr and a
+/// non-zero exit: a tray whose worker or window died answers nothing, and
+/// a panic inside the platform's loop cannot unwind anyway.
+fn exit_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        eprintln!("kv: kv tray stopped after an internal error");
+        std::process::exit(101);
+    }));
+}
+
+/// The icon is up: what an update started this tray for happens now. A
+/// tray that fails before this is not the one the update ends with.
+pub fn icon_up(after_update: Option<AfterUpdate>) {
+    if let Some(after) = after_update {
+        // The tray this one replaces quits once it sees this.
+        if let Some(ready) = &after.ready_file {
+            let _ = std::fs::write(ready, b"");
+        }
+        notify::tray(updated_text(&after.version));
+    }
+    // The tray is up, so this kv works: what a Windows update left of the
+    // old one can go.
+    if let Ok(installed) = crate::update::swap::installed_exe() {
+        crate::update::swap::clean_old(&installed);
+    }
+}
+
+/// Linux: the icon on a GTK thread of its own.
+#[cfg(target_os = "linux")]
+pub mod gtk_tray {
+    use std::cell::RefCell;
+
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+    use super::{AfterUpdate, Tray, UiEvent, icon_up};
+    use crate::tray::model::Model;
+
+    enum ToGtk {
+        Show(Model),
+        Quit,
+    }
+
+    /// What the rest of the tray holds of the icon: a way to send it
+    /// models.
+    pub struct GtkTray {
+        to_gtk: UnboundedSender<ToGtk>,
+    }
+
+    impl GtkTray {
+        pub fn show(&self, model: Model) {
+            let _ = self.to_gtk.send(ToGtk::Show(model));
+        }
+
+        /// Takes the icon down and ends the GTK thread.
+        pub fn quit(&self) {
+            let _ = self.to_gtk.send(ToGtk::Quit);
+        }
+    }
+
+    /// Starts the GTK thread, which builds the icon and then runs GTK's
+    /// loop. A failure reaches the windows' loop as `TrayFailed`.
+    pub fn start(after_update: Option<AfterUpdate>, events: UnboundedSender<UiEvent>) -> GtkTray {
+        let (to_gtk, mut received) = unbounded_channel();
+        let failed = events.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kv-tray-gtk".into())
+            .spawn(move || {
+                if let Err(e) = gtk::init() {
+                    let _ = events.send(UiEvent::TrayFailed(format!("GTK did not start: {e}")));
+                    return;
+                }
+                let tray = match Tray::new() {
+                    Ok(tray) => RefCell::new(Some(tray)),
+                    Err(e) => {
+                        let _ = events.send(UiEvent::TrayFailed(e.to_string()));
+                        return;
+                    }
+                };
+                icon_up(after_update);
+                // gtk::init made this thread the owner of GTK's main
+                // context, so the icon is only ever touched here.
+                gtk::glib::MainContext::default().spawn_local(async move {
+                    while let Some(message) = received.recv().await {
+                        match message {
+                            ToGtk::Show(model) => {
+                                if let Some(tray) = tray.borrow_mut().as_mut() {
+                                    tray.show(model);
+                                }
+                            }
+                            ToGtk::Quit => break,
+                        }
+                    }
+                    tray.borrow_mut().take();
+                    gtk::main_quit();
+                });
+                gtk::main();
+            });
+        if let Err(e) = spawned {
+            let _ = failed.send(UiEvent::TrayFailed(format!(
+                "cannot start the tray icon's thread: {e}"
+            )));
+        }
+        GtkTray { to_gtk }
+    }
+}
+
+pub struct Tray {
     icon: TrayIcon,
     /// The icon's menu. It stays the same menu for the tray's life and
     /// `show` changes its items in place: on Windows a click on a menu that
@@ -379,13 +236,10 @@ struct Tray {
     /// What `menu` holds, item for item.
     items: Vec<Native>,
     shown: Option<Model>,
-    /// The editing keys for kv's window.
-    #[cfg(target_os = "macos")]
-    _edit: Option<Menu>,
 }
 
 impl Tray {
-    fn new() -> Result<Self, tray_icon::Error> {
+    pub fn new() -> Result<Self, tray_icon::Error> {
         let menu = Menu::new();
         let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
@@ -395,25 +249,23 @@ impl Tray {
         let image = image(IconState::Off);
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(image);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let builder = builder.with_icon(image);
         Ok(Self {
             icon: builder.build()?,
             menu,
             items: Vec::new(),
             shown: None,
-            #[cfg(target_os = "macos")]
-            _edit: webview::edit_menu(),
         })
     }
 
-    fn show(&mut self, model: Model) {
+    pub fn show(&mut self, model: Model) {
         let shown = self.shown.take();
         if shown.as_ref().map(|s| s.icon) != Some(model.icon) {
             let image = image(model.icon);
             #[cfg(target_os = "macos")]
             let _ = self.icon.set_icon_templated(Some(image));
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             let _ = self.icon.set_icon(Some(image));
         }
         if shown.as_ref().map(|s| &s.tooltip) != Some(&model.tooltip) {
@@ -539,17 +391,6 @@ fn native(item: &Item) -> Native {
     }
 }
 
-/// What to tell the user when the window cannot open.
-fn no_window(error: &str) -> String {
-    if cfg!(windows) {
-        // Almost always a missing runtime; the error is on stderr.
-        let _ = error;
-        "kv's window needs the Microsoft Edge WebView2 Runtime".to_owned()
-    } else {
-        format!("kv's window could not open: {error}")
-    }
-}
-
 /// `kv tray-notices`: kv.app's notification helper.
 #[cfg(target_os = "macos")]
 pub fn run_notices() -> io::Result<()> {
@@ -579,7 +420,8 @@ fn start_helper(
 
 /// The real desktop: notifications, kv's window, the login item.
 struct System {
-    proxy: EventLoopProxy<Message>,
+    /// The windows' loop.
+    ui: UnboundedSender<UiEvent>,
     /// kv.app, which posts notifications the user can answer.
     #[cfg(target_os = "macos")]
     notices: Option<notices::Helper>,
@@ -594,11 +436,11 @@ impl Desktop for System {
     }
 
     fn show_window(&self, _tab: Tab) {
-        let _ = self.proxy.send_event(Message::Open);
+        let _ = self.ui.send(UiEvent::Open);
     }
 
     fn page(&self, message: ToPage) {
-        let _ = self.proxy.send_event(Message::Page(Box::new(message)));
+        let _ = self.ui.send(UiEvent::Page(Box::new(message)));
     }
 
     fn login_is_on(&self) -> bool {
@@ -650,6 +492,8 @@ fn open_in_browser(url: &str) {
     let child = Command::new("/usr/bin/open").arg(url).spawn();
     #[cfg(windows)]
     let child = Command::new("explorer").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let child = Command::new("xdg-open").arg(url).spawn();
     // Nobody waits for the browser, so reap it off to the side.
     if let Ok(mut child) = child {
         std::thread::spawn(move || {
