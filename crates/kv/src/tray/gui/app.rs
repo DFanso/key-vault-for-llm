@@ -19,7 +19,7 @@ use super::menu::Intent;
 use super::state::{Screen, WindowState};
 use super::theme::{self, size};
 use super::widgets::{self, Button, Look};
-use super::{Hub, UiEvent, home, text};
+use super::{Hub, UiEvent, approvals, home, text};
 use crate::tray::window::Tab;
 
 /// Below this many seconds the pill says only how long is left, in amber.
@@ -290,6 +290,7 @@ impl Render for AppView {
 
         let body: AnyElement = match screen {
             Screen::Tab(Tab::Home) => home::render(&self.hub, cx),
+            Screen::Tab(Tab::Approvals) => approvals::render(&self.hub, cx),
             other => div()
                 .pt(px(40.0))
                 .flex()

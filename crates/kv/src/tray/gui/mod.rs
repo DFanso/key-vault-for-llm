@@ -10,6 +10,7 @@
 //! clicks, so its menu is all there is, and Open kv opens the full window.
 
 pub mod app;
+pub mod approvals;
 pub mod flyout;
 pub mod home;
 pub mod icons;

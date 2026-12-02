@@ -29,6 +29,9 @@ pub enum Look {
     Danger,
     /// Filled red.
     DangerFill,
+    /// Plain grey text that turns red when hovered, for a strong choice
+    /// that should not draw the eye (`button.quiet`).
+    Quiet,
 }
 
 /// A button's size.
@@ -110,7 +113,11 @@ impl Button {
             .border_color(edge)
             .bg(bg)
             .text_color(fg)
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(if self.look == Look::Quiet {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::SEMIBOLD
+            })
             .whitespace_nowrap();
         node = match self.size {
             Size::Normal => node.min_h(px(32.0)).px(px(14.0)).py(px(5.0)),
@@ -152,6 +159,7 @@ fn colours(p: &Palette, look: Look) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
         Look::Ghost => (p.text_2.hsla(), clear, clear),
         Look::Danger => (p.red.hsla(), p.glass.hsla(), p.line_strong.hsla()),
         Look::DangerFill => (gpui::white(), p.red_fill.hsla(), clear),
+        Look::Quiet => (p.text_2.hsla(), clear, clear),
     }
 }
 
@@ -163,6 +171,7 @@ fn hovered(p: &Palette, look: Look) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
         Look::Outline => (p.accent.hsla(), bg, p.accent.hsla()),
         Look::Ghost => (p.accent.hsla(), p.accent_soft.hsla(), edge),
         Look::Danger => (p.red.hsla(), p.red_soft.hsla(), p.red.hsla()),
+        Look::Quiet => (p.red.hsla(), p.red_soft.hsla(), edge),
     }
 }
 
@@ -345,6 +354,29 @@ impl Tone {
             Tone::Fill => (p.accent_fill.hsla(), p.on_accent.hsla(), None),
         }
     }
+}
+
+/// A small pill of text in `tone`, with an icon (`.chip`).
+pub fn chip(label: impl Into<SharedString>, tone: Tone, icon: Option<KvIcon>, cx: &App) -> Div {
+    let p = theme::current(cx);
+    let (bg, fg, edge) = tone.colours(p);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(9.0))
+        .py(px(1.0))
+        .rounded(size::PILL)
+        .bg(bg)
+        .text_color(fg)
+        .border_1()
+        .border_color(edge.unwrap_or(gpui::transparent_black()))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .children(icon.map(|icon| Icon::new(icon).size(px(12.0))))
+        .child(label.into())
 }
 
 /// An icon on a rounded tile in `tone` (`.stat-icon`). The page draws the
