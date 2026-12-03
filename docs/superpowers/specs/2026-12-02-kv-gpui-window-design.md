@@ -155,6 +155,13 @@ risk, and the first thing the spike checks (§9, step 0).
   form. "Open kv" grows it into the full window.
 - **The full window:** a normal window with kv's title area, at today's
   size limits.
+  - **Changed after the Mac hand check (2026-12-03, Leo):** on macOS and
+    Windows it is 1.9.6's popup again: no frame, 800x600, placed under the
+    icon as the flyout is, hidden on a click elsewhere unless `Stays`
+    holds (a dialog, the file panel, a device prompt, or the user moved
+    it by its top bar), and hidden by a click on the icon or Esc. Hiding
+    does not tell the worker the window closed, as in 1.9. Linux keeps an
+    ordinary titled window, which the compositor places.
 - **Root view:** `KvWindow` holds what `app.js` keeps in `page`:
   - screen, tab, menu mode, theme;
   - the overview, audit entries, the open form, dialogs, messages, update
@@ -323,7 +330,14 @@ What the probes on this VM (Ubuntu 26.04, x86_64) showed, with gpui-pre
   embedded `page/` files, the URL check on IPC, and the `kv.receive(json)`
   bridge. With no web page, there is nothing for them to guard.
 - Passphrases and secret values become `SecretText` as soon as a view takes
-  them from its input, and the input is then cleared.
+  them from its input. The passphrase fields (unlock, Show value) are
+  then cleared.
+  - **Changed after the Mac hand check (2026-12-03, Leo):** a handle
+    form's secret fields are *not* cleared on Save. They keep what was
+    typed until the form closes (Save accepted, Cancel, Esc, a lock), as
+    1.9.6's form did, so an error from the tray means fixing one field
+    rather than retyping every secret. The typed text stays in the
+    input's rope for that time, the same known limit as in §6.
 
 `tray_worker.rs`, the worker's 54 tests against a live daemon and a
 recording `Desktop`, keep running unchanged. That is the main guarantee that
