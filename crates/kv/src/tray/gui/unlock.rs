@@ -8,21 +8,27 @@
 //! the field for a fresh one, so the text, and the field's undo history,
 //! go at once. On macOS, Secure Event Input is on while the field has the
 //! keyboard.
+//!
+//! The field has the cursor as the screen shows, and again when a device
+//! prompt gives way to it. Esc closes the Quit confirmation if it is up,
+//! else hides the window, as 1.9's did.
 
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Window, div, img, px,
+    App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Window, div, img, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use kv_core::secret::SecretText;
 
-use super::Hub;
 use super::icons::{KvIcon, LOGO};
+use super::menu::Intent;
 use super::secure_input;
 use super::state::WindowState;
 use super::theme::{self, size};
 use super::widgets::{self, Button, Look, Segment, Size};
+use super::{Hub, UiEvent, dialogs};
 use crate::tray::window::Theme;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// What the unlock screen shows, from the window's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +64,12 @@ pub fn look(state: &WindowState) -> Shown {
 /// The unlock screen.
 pub struct UnlockView {
     hub: Hub,
+    events: UnboundedSender<UiEvent>,
+    /// The screen's own focus, for Esc while the field does not have it
+    /// (a device prompt is up).
+    focus: FocusHandle,
+    /// Whether the field has been given the cursor since it showed.
+    placed: bool,
     pass: Entity<InputState>,
     /// Whether the field has the keyboard, and the window the focus.
     focused: bool,
@@ -69,7 +81,12 @@ pub struct UnlockView {
 }
 
 impl UnlockView {
-    pub fn new(hub: Hub, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        hub: Hub,
+        events: UnboundedSender<UiEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (pass, field_events) = Self::field(window, cx);
         let activation = cx.observe_window_activation(window, |this, window, _| {
             this.active = window.is_window_active();
@@ -77,6 +94,9 @@ impl UnlockView {
         });
         Self {
             hub,
+            events,
+            focus: cx.focus_handle(),
+            placed: false,
             pass,
             focused: false,
             active: window.is_window_active(),
@@ -145,10 +165,24 @@ impl Drop for UnlockView {
 }
 
 impl Render for UnlockView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
+        let shown = look(self.hub.read(cx));
+        // The field takes the cursor when it shows, as the page's did.
+        if shown.passphrase && !self.placed {
+            self.placed = true;
+            self.pass.update(cx, |field, cx| field.focus(window, cx));
+        } else if !shown.passphrase {
+            self.placed = false;
+            if window.focused(cx).is_none() {
+                window.focus(&self.focus, cx);
+            }
+        }
         let state = self.hub.read(cx);
-        let shown = look(state);
+        let confirm = state
+            .confirm
+            .clone()
+            .map(|asked| dialogs::confirm(&self.hub, &asked, cx));
         let chosen = state.theme;
         let hub = self.hub.clone();
 
@@ -239,7 +273,23 @@ impl Render for UnlockView {
             card = card.child(widgets::error_line(message, cx));
         }
 
+        let (keys, events) = (self.hub.clone(), self.events.clone());
         div()
+            .track_focus(&self.focus)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.key != "escape" || keystroke.modifiers.modified() {
+                    return;
+                }
+                if keys.read(cx).confirm.is_some() {
+                    keys.act(cx, WindowState::cancel_confirm);
+                } else {
+                    let _ = events.send(UiEvent::Intent(Intent::HideWindow));
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -266,10 +316,11 @@ impl Render for UnlockView {
                         Button::new("quit", "Quit kv tray")
                             .icon(KvIcon::Power)
                             .look(Look::Ghost)
-                            .on_click(move |_, _, cx| hub.act(cx, WindowState::quit))
+                            .on_click(move |_, _, cx| hub.act(cx, WindowState::ask_quit))
                             .build(cx),
                     ),
             )
+            .children(confirm)
     }
 }
 

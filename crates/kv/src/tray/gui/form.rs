@@ -10,10 +10,10 @@
 //! shows while every choice it hangs from has one of its options.
 //!
 //! Save sends what is shown through `SubmitForm`, each value as a
-//! `SecretText` taken from its field at once; the secret fields then start
-//! over empty, so what was typed goes with them. The tray checks the
-//! values: its `FormError` shows under the fields, and `FormDone` closes
-//! the form.
+//! `SecretText` taken from its field at once. The fields keep what was
+//! typed, as 1.9's did, so a `FormError` (shown under the fields) means
+//! fixing one field, not typing every secret again; `FormDone` or Cancel
+//! closes the form and its fields go with it.
 
 use std::collections::BTreeMap;
 
@@ -300,46 +300,15 @@ impl FormDialog {
         typed
     }
 
-    /// Save: what is shown goes to the tray, and the secret fields start
-    /// over empty.
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Save: what is shown goes to the tray, as `SecretText` for secrets.
+    /// The fields keep what was typed until the form closes, as 1.9's did,
+    /// so a value the tray turns down (a bad name, a missing host) does
+    /// not have to be typed again; closing the form drops the fields.
+    fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.model.step == Step::Pick {
             return;
         }
         let values = self.model.collect(&self.typed(cx));
-        let secret_keys: Vec<String> = self
-            .model
-            .view
-            .fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Secret)
-            .map(|f| f.key.clone())
-            .collect();
-        for key in secret_keys {
-            let input = self.secret_input(window, cx);
-            self.inputs.insert(key, input);
-        }
-        for rows in self.pairs.values_mut() {
-            for row in rows.iter_mut() {
-                let kept = row.kept.is_some();
-                row.value = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .masked(true)
-                        .placeholder(if kept { "unchanged" } else { "value" })
-                });
-            }
-        }
-        // The new value fields need watching too.
-        let values_inputs: Vec<Entity<InputState>> = self
-            .pairs
-            .values()
-            .flatten()
-            .map(|row| row.value.clone())
-            .collect();
-        for input in values_inputs {
-            self.watch(&input, true, window, cx);
-        }
-        self.secure = None;
         self.hub.act(cx, |s| s.submit_form(values));
         cx.notify();
     }

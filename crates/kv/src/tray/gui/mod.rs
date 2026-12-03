@@ -420,6 +420,10 @@ impl Shell {
             }
             // Placing it as it opens is not the user's doing.
             UiEvent::Moved => {
+                // A row's menu is placed by its button: on a resize it goes.
+                if self.hub.read(cx).row_menu.is_some() {
+                    self.hub.act(cx, WindowState::close_row_menu);
+                }
                 if self.full_window.is_some() && self.flyout.settled(now) {
                     self.stays.moved = true;
                 }
@@ -461,18 +465,30 @@ impl Shell {
         if let Some(full) = self.full_window.take() {
             let _ = full.update(cx, |_, window, _| window.remove_window());
         }
-        self.closed(now, cx);
+        self.hidden(now, cx);
     }
 
-    /// The full window is gone: a value it showed goes, and the worker
-    /// knows.
-    fn closed(&mut self, now: Instant, cx: &mut App) {
+    /// kv's window went out of sight: a value it showed goes, and the
+    /// rest waits for the next time it shows. As in 1.9, where hiding left
+    /// the window in place, the worker is not told: it keeps the open
+    /// form, import or file and the session's prompt state, so the window
+    /// comes back as it was and "Open kv" while locked does not prompt
+    /// Touch ID or Hello by itself each time.
+    fn hidden(&mut self, now: Instant, cx: &mut App) {
         self.page(ToPage::Hidden, now, cx);
         if self.flyout.is_open() {
             self.flyout.hide(now);
         }
         self.close_flyout(cx);
         self.stays = Stays::default();
+    }
+
+    /// The user closed the full window through the system (its title bar
+    /// on Linux): the worker drops what the window had open, so its
+    /// dialogs go too, unanswered, and the next open starts afresh.
+    fn closed(&mut self, now: Instant, cx: &mut App) {
+        self.hidden(now, cx);
+        self.hub.act(cx, WindowState::window_closed);
         self.open_for_worker = false;
         let _ = self.actions.send(Action::WindowClosed);
     }
@@ -646,7 +662,8 @@ fn round_corners(window: &Window) {
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
 
-    let Ok(handle) = window.window_handle() else {
+    // The trait's, not GPUI's own `window_handle` (its window id).
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
@@ -843,10 +860,12 @@ impl Render for KvWindow {
         let face = self.hub.read(cx).face();
         if !self.flyout && face == Face::Unlock {
             self.app = None;
-            let hub = self.hub.clone();
+            let (hub, events) = (self.hub.clone(), self.events.clone());
             let view = self
                 .unlock
-                .get_or_insert_with(|| cx.new(|cx| unlock::UnlockView::new(hub, window, cx)))
+                .get_or_insert_with(|| {
+                    cx.new(|cx| unlock::UnlockView::new(hub, events, window, cx))
+                })
                 .clone();
             return div().size_full().child(view);
         }

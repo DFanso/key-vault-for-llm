@@ -11,6 +11,7 @@
 //! What others wrote (notes, names) is drawn as plain text.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -19,7 +20,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledText, Window, div, px,
 };
 use gpui_component::Icon;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use kv_core::policy::Mode;
 use kv_core::secret::SecretKind;
 
@@ -129,12 +130,21 @@ fn ago(secs: u64) -> String {
     super::text::ago(secs, home::unix_now())
 }
 
-/// A Unix time as a date and time, UTC.
+/// A Unix time as the user's local date and time, as 1.9's page showed it
+/// (`toLocaleString`): "2026-12-09 11:00".
 pub fn when(secs: u64) -> String {
-    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-    let text = humantime::format_rfc3339_seconds(at).to_string();
-    // 2026-12-09T10:00:00Z → 2026-12-09 10:00 UTC
-    format!("{} {} UTC", &text[..10], &text[11..16])
+    when_in(secs, &chrono::Local)
+}
+
+/// `when` in the time zone `zone`.
+pub fn when_in<Z: chrono::TimeZone>(secs: u64, zone: &Z) -> String
+where
+    Z::Offset: std::fmt::Display,
+{
+    let secs = i64::try_from(secs).unwrap_or(i64::MAX);
+    zone.timestamp_opt(secs, 0)
+        .single()
+        .map_or_else(String::new, |at| at.format("%Y-%m-%d %H:%M").to_string())
 }
 
 /// The Shares screen: it keeps the kind picked for the records.
@@ -280,11 +290,16 @@ impl Render for SharesView {
             );
             if !request.expired {
                 let code = code.clone();
+                let button = format!("share-code-{index}");
+                let says = self
+                    .hub
+                    .read(cx)
+                    .copy_says(&button, "Copy code", Instant::now());
                 buttons = buttons.child(
-                    Button::new(("share-copy-code", index), "Copy code")
+                    Button::new(("share-copy-code", index), says)
                         .icon(KvIcon::Copy)
                         .look(Look::Primary)
-                        .on_click(move |_, _, cx| copy.act(cx, |s| s.copy_text(&code)))
+                        .on_click(move |_, _, cx| copy.act(cx, |s| s.copy_text(&button, &code)))
                         .build(cx),
                 );
             }
@@ -654,6 +669,8 @@ pub struct ShareView {
     /// gone, so Esc still reaches the frame.
     focus: gpui::FocusHandle,
     result_focused: bool,
+    /// Enter in any field sends, as the page's form did.
+    _enter: Vec<gpui::Subscription>,
 }
 
 impl ShareView {
@@ -669,6 +686,16 @@ impl ShareView {
         let from = field("Shown to them as the sender; not verified", window, cx);
         let first = if text.code.is_some() { &code } else { &note };
         first.update(cx, |input, cx| input.focus(window, cx));
+        let enter = [&code, &name, &note, &from]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit(cx);
+                    }
+                })
+            })
+            .collect();
         let handle = sendable(hub.read(cx))
             .into_iter()
             .find(|(_, _, usable)| *usable)
@@ -685,10 +712,21 @@ impl ShareView {
             file_error: None,
             focus: cx.focus_handle(),
             result_focused: false,
+            _enter: enter,
         }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        // Not twice, and not once the result shows.
+        if self
+            .hub
+            .read(cx)
+            .share
+            .as_ref()
+            .is_none_or(|share| share.busy || share.result.is_some())
+        {
+            return;
+        }
         let read = |input: &Entity<InputState>, cx: &App| input.read(cx).value().to_string();
         let typed = Typed {
             code: read(&self.code, cx),
@@ -708,14 +746,19 @@ impl ShareView {
             cx.notify();
             return;
         }
+        // The panel takes the focus: the window stays up until it closes.
+        self.hub.act(cx, |s| s.picking = true);
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
         });
+        let hub = self.hub.clone();
         cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let path: PathBuf = match answer.await {
+            let answer = answer.await;
+            cx.update(|cx| hub.act(cx, |s| s.picking = false));
+            let path: PathBuf = match answer {
                 Ok(Ok(Some(paths))) => match paths.into_iter().next() {
                     Some(path) => path,
                     None => return,
@@ -834,11 +877,17 @@ impl Render for ShareView {
                     }
                     if !output.is_empty() {
                         let output = output.clone();
+                        let says =
+                            self.hub
+                                .read(cx)
+                                .copy_says("share-output", "Copy", Instant::now());
                         buttons = buttons.child(
-                            Button::new("share-copy", "Copy")
+                            Button::new("share-copy", says)
                                 .icon(KvIcon::Copy)
                                 .look(Look::Primary)
-                                .on_click(move |_, _, cx| copy.act(cx, |s| s.copy_text(&output)))
+                                .on_click(move |_, _, cx| {
+                                    copy.act(cx, |s| s.copy_text("share-output", &output))
+                                })
                                 .build(cx),
                         );
                     }
@@ -1178,7 +1227,7 @@ mod tests {
         let result = s.share.as_ref().unwrap().result.clone().unwrap();
         assert_eq!(result.output, "kv-request:v1:abc");
         assert_eq!(result.safety_code, "7KQ2-M9XD");
-        s.copy_text(&result.output);
+        s.copy_text("share-output", &result.output);
         assert!(matches!(
             s.take_outbox().as_slice(),
             [FromPage::Copy { text }] if text.expose() == "kv-request:v1:abc"
@@ -1195,7 +1244,9 @@ mod tests {
     }
 
     #[test]
-    fn dates_read_in_utc() {
-        assert_eq!(when(1_796_000_000), "2026-11-30 00:53 UTC");
+    fn dates_read_in_the_time_zone_given() {
+        assert_eq!(when_in(1_796_000_000, &chrono::Utc), "2026-11-30 00:53");
+        let colombo = chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        assert_eq!(when_in(1_796_000_000, &colombo), "2026-11-30 06:23");
     }
 }

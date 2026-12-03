@@ -8,7 +8,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 
 use super::Hub;
 use super::dialogs;
@@ -33,6 +33,8 @@ pub struct FileView {
     hub: Hub,
     name: Entity<InputState>,
     cmds: Entity<InputState>,
+    /// Enter in either field saves, as the page's form did.
+    _enter: Vec<gpui::Subscription>,
 }
 
 impl FileView {
@@ -46,10 +48,28 @@ impl FileView {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let cmds = cx.new(|cx| InputState::new(window, cx));
         name.update(cx, |input, cx| input.focus(window, cx));
-        Self { hub, name, cmds }
+        let enter = [&name, &cmds]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.save(cx);
+                    }
+                })
+            })
+            .collect();
+        Self {
+            hub,
+            name,
+            cmds,
+            _enter: enter,
+        }
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.hub.read(cx).file.as_ref().is_none_or(|f| f.saving) {
+            return;
+        }
         let name = self.name.read(cx).value().to_string();
         let cmds = self.cmds.read(cx).value().to_string();
         self.hub.act(cx, |s| s.save_file(&name, &cmds));

@@ -274,6 +274,17 @@ impl HandlesView {
     pub fn focus_find(&self, window: &mut Window, cx: &mut App) {
         self.find.update(cx, |find, cx| find.focus(window, cx));
     }
+
+    /// Esc while the search has the cursor and holds text: it empties,
+    /// and the list shows everything again. Whether it did.
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !widgets::clear_on_escape(&self.find, window, cx) {
+            return false;
+        }
+        self.filter.query.clear();
+        cx.notify();
+        true
+    }
 }
 
 impl Render for HandlesView {
@@ -661,9 +672,14 @@ fn row_menu(hub: &Hub, name: &str, cx: &App) -> AnyElement {
         ),
         (KvIcon::Trash2, "Remove", |s, n| s.confirm_remove(n), true),
     ];
+    let out = hub.clone();
     let mut menu = div()
         .id("row-menu")
         .occlude()
+        // A press anywhere else closes it, as 1.9's did.
+        .on_mouse_down_out(move |_, _, cx| {
+            out.act(cx, |s| s.row_menu_pressed_out(std::time::Instant::now()))
+        })
         .w(px(190.0))
         .flex()
         .flex_col()

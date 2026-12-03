@@ -8,7 +8,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, img, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div,
+    img, px,
 };
 use gpui_component::Icon;
 use gpui_component::scroll::ScrollableElement;
@@ -163,6 +164,10 @@ pub struct AppView {
     share: Option<(ShareStep, Entity<ShareView>)>,
     import: Option<Entity<ImportView>>,
     file: Option<Entity<FileView>>,
+    /// The body's scroll, and the screen it was last drawn for: a new
+    /// screen starts at its top, as 1.9's did.
+    scroll: ScrollHandle,
+    scrolled_for: Option<Screen>,
 }
 
 impl AppView {
@@ -195,6 +200,8 @@ impl AppView {
             reveal: None,
             import: None,
             file: None,
+            scroll: ScrollHandle::new(),
+            scrolled_for: None,
             shares,
             share: None,
             audit,
@@ -275,6 +282,10 @@ impl Render for AppView {
         let state = self.hub.read(cx);
         let shown = look(state);
         let screen = state.screen;
+        if self.scrolled_for != Some(screen) {
+            self.scrolled_for = Some(screen);
+            self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
 
         let hide = {
             let events = self.events.clone();
@@ -472,7 +483,7 @@ impl Render for AppView {
                 Button::new("quit", "Quit")
                     .icon(KvIcon::Power)
                     .look(Look::Danger)
-                    .on_click(move |_, _, cx| quit.act(cx, WindowState::quit))
+                    .on_click(move |_, _, cx| quit.act(cx, WindowState::ask_quit))
                     .build(cx),
             );
 
@@ -551,6 +562,10 @@ impl Render for AppView {
                         hub.act(cx, |s| s.go(Screen::Tab(Tab::Handles)));
                         handles.update(cx, |view, cx| view.focus_find(window, cx));
                     }
+                    // A search with text in it clears first, as in 1.9.
+                    Some(Key::Hide)
+                        if handles.update(cx, |view, cx| view.clear_search(window, cx))
+                            || audit.update(cx, |view, cx| view.clear_search(window, cx)) => {}
                     Some(Key::Hide) => {
                         let _ = events.send(UiEvent::Intent(Intent::HideWindow));
                     }
@@ -570,11 +585,28 @@ impl Render for AppView {
             .child(tabs)
             .child(
                 div()
-                    .id("scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(div().pt(px(12.0)).px(px(20.0)).pb(px(20.0)).child(body)),
+                    .relative()
+                    .child(
+                        div()
+                            .id("scroll")
+                            .size_full()
+                            .track_scroll(&self.scroll)
+                            // A row's menu is placed by its button; when the list
+                            // moves, the menu goes, as in 1.9.
+                            .on_scroll({
+                                let hub = self.hub.clone();
+                                move |_, _, cx| {
+                                    if hub.read(cx).row_menu.is_some() {
+                                        hub.act(cx, WindowState::close_row_menu);
+                                    }
+                                }
+                            })
+                            .overflow_y_scroll()
+                            .child(div().pt(px(12.0)).px(px(20.0)).pb(px(20.0)).child(body)),
+                    )
+                    .vertical_scrollbar(&self.scroll),
             )
             .child(foot)
             .children(toast)

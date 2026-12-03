@@ -23,6 +23,10 @@ dirs = "7.0"
 futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
 humantime = "2"
+# Share requests' times in the user's own time zone (Shares), as 1.9's page
+# showed them. Already built under GPUI and gpui-component with this
+# feature; no new crate.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 kv-core = { path = "../kv-core" }
 notify-rust = "4.18"
 percent-encoding = "2.3"

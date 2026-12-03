@@ -19,7 +19,7 @@ use gpui::{
     ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::Icon;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use kv_core::secret::SecretText;
 use zeroize::Zeroizing;
 
@@ -212,6 +212,8 @@ pub struct ImportView {
     name: Entity<InputState>,
     /// Each variable, ticked or not, in the preview's order.
     ticks: Vec<bool>,
+    /// Enter in the name saves, as the page's form did.
+    _enter: gpui::Subscription,
 }
 
 impl ImportView {
@@ -225,10 +227,23 @@ impl ImportView {
         };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
         name.update(cx, |input, cx| input.focus(window, cx));
-        Self { hub, name, ticks }
+        let enter = cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.save(cx);
+            }
+        });
+        Self {
+            hub,
+            name,
+            ticks,
+            _enter: enter,
+        }
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.hub.read(cx).import.as_ref().is_none_or(|i| i.saving) {
+            return;
+        }
         let name = self.name.read(cx).value().to_string();
         let keep = kept(self.hub.read(cx), &self.ticks);
         self.hub.act(cx, |s| s.save_import(&name, keep));

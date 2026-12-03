@@ -152,6 +152,17 @@ impl AuditView {
     pub fn focus_search(&self, window: &mut Window, cx: &mut gpui::App) {
         self.search.update(cx, |s, cx| s.focus(window, cx));
     }
+
+    /// Esc while the search has the cursor and holds text: it empties,
+    /// and the list shows everything again. Whether it did.
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !widgets::clear_on_escape(&self.search, window, cx) {
+            return false;
+        }
+        self.query.clear();
+        cx.notify();
+        true
+    }
 }
 
 impl Render for AuditView {

@@ -162,6 +162,24 @@ pub struct FormDialog {
     pub error: Option<String>,
 }
 
+/// How long a Copy button says how the copy went (1.9's two seconds).
+pub const COPY_SAID_FOR: Duration = Duration::from_secs(2);
+
+/// A Copy button that was pressed: it waits for the tray's `Copied`, then
+/// says how it went for a moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyLabel {
+    /// Which button, by the name its view gives it.
+    pub button: String,
+    /// The tray's answer, once it has come.
+    pub done: Option<bool>,
+    pub since: Instant,
+}
+
+/// How soon after a press outside a row's menu closed it a click on that
+/// row's ⋯ is the same press, not a new one.
+const ROW_MENU_RECLICK: Duration = Duration::from_millis(500);
+
 /// Everything the window shows.
 #[derive(Debug)]
 pub struct WindowState {
@@ -194,6 +212,12 @@ pub struct WindowState {
     pub unlock_message: Option<String>,
     /// The handle whose ⋯ menu is open.
     pub row_menu: Option<String>,
+    /// The row whose menu a press elsewhere just closed, and when: that
+    /// press may be on the row's own ⋯, whose click then must not open the
+    /// menu again (1.9 left the button out of "elsewhere").
+    row_menu_pressed_out: Option<(String, Instant)>,
+    /// The Copy button last pressed, and how its copy went.
+    pub copy_label: Option<CopyLabel>,
     pub form: Option<FormDialog>,
     pub confirm: Option<Confirm>,
     pub reveal: Option<Reveal>,
@@ -234,6 +258,8 @@ impl Default for WindowState {
             toast: None,
             unlock_message: None,
             row_menu: None,
+            row_menu_pressed_out: None,
+            copy_label: None,
             form: None,
             confirm: None,
             reveal: None,
@@ -348,7 +374,14 @@ impl WindowState {
                     self.show_value(handle, fields, false, now);
                 }
             }
-            ToPage::Copied { .. } => {}
+            ToPage::Copied { done } => {
+                if let Some(label) = &mut self.copy_label
+                    && label.done.is_none()
+                {
+                    label.done = Some(done);
+                    label.since = now;
+                }
+            }
             ToPage::RevealAsk { handle, message } => {
                 if self.asking_for(&handle) {
                     self.reveal = Some(Reveal::Asking {
@@ -491,7 +524,13 @@ impl WindowState {
             self.padlock.is_some(),
             self.toast.is_some(),
             self.reveal.is_some(),
+            self.copy_label.is_some(),
         );
+        if self.copy_label.as_ref().is_some_and(|label| {
+            label.done.is_some() && now.saturating_duration_since(label.since) >= COPY_SAID_FOR
+        }) {
+            self.copy_label = None;
+        }
         if self
             .padlock
             .is_some_and(|p| now.saturating_duration_since(p.since) >= PADLOCK_FOR)
@@ -515,6 +554,7 @@ impl WindowState {
                 self.padlock.is_some(),
                 self.toast.is_some(),
                 self.reveal.is_some(),
+                self.copy_label.is_some(),
             )
     }
 
@@ -649,6 +689,13 @@ impl WindowState {
         });
     }
 
+    /// The window was closed for good (not hidden): the tray has dropped
+    /// its form, import and file, so their dialogs, and the rest, go
+    /// without a word to it.
+    pub fn window_closed(&mut self) {
+        self.close_all(false);
+    }
+
     /// Puts away every dialog. `tell` says whether the tray hears that the
     /// user cancelled them (a form, an import, a file); a lock does not.
     fn close_all(&mut self, tell: bool) {
@@ -730,10 +777,25 @@ impl WindowState {
     }
 
     pub fn toggle_row_menu(&mut self, handle: &str) {
+        self.toggle_row_menu_at(handle, Instant::now());
+    }
+
+    pub fn toggle_row_menu_at(&mut self, handle: &str, now: Instant) {
+        let just_closed = self.row_menu_pressed_out.take().is_some_and(|(row, at)| {
+            row == handle && now.saturating_duration_since(at) < ROW_MENU_RECLICK
+        });
         self.row_menu = match &self.row_menu {
             Some(open) if open == handle => None,
+            _ if just_closed => None,
             _ => Some(handle.to_owned()),
         };
+    }
+
+    /// A press outside the open menu closes it.
+    pub fn row_menu_pressed_out(&mut self, now: Instant) {
+        if let Some(row) = self.row_menu.take() {
+            self.row_menu_pressed_out = Some((row, now));
+        }
     }
 
     pub fn close_row_menu(&mut self) {
@@ -840,7 +902,36 @@ impl WindowState {
             && let Some(field) = fields.get(index)
         {
             let text = SecretText::new(field.value.expose());
+            self.pressed_copy(&format!("reveal-{index}"));
             self.send(FromPage::Copy { text });
+        }
+    }
+
+    fn pressed_copy(&mut self, button: &str) {
+        self.copy_label = Some(CopyLabel {
+            button: button.to_owned(),
+            done: None,
+            since: Instant::now(),
+        });
+    }
+
+    /// What Copy button `button` says at `now`: `normal` (Copy, Copy
+    /// code), or for a moment after the tray answers, Copied or Not
+    /// copied, as 1.9's did.
+    pub fn copy_says(&self, button: &str, normal: &'static str, now: Instant) -> &'static str {
+        match &self.copy_label {
+            Some(CopyLabel {
+                button: pressed,
+                done: Some(done),
+                since,
+            }) if pressed == button && now.saturating_duration_since(*since) < COPY_SAID_FOR => {
+                if *done {
+                    "Copied"
+                } else {
+                    "Not copied"
+                }
+            }
+            _ => normal,
         }
     }
 
@@ -921,8 +1012,9 @@ impl WindowState {
     /// Copy on text the window shows that is not a handle's value: a
     /// request code or a sealed share. It goes through the tray as a
     /// value's Copy does.
-    pub fn copy_text(&mut self, text: &str) {
+    pub fn copy_text(&mut self, button: &str, text: &str) {
         if !text.is_empty() {
+            self.pressed_copy(button);
             self.send(FromPage::Copy {
                 text: SecretText::new(text),
             });
@@ -989,6 +1081,17 @@ impl WindowState {
 
     pub fn quit(&mut self) {
         self.send(FromPage::Quit);
+    }
+
+    /// Quit on the window (its foot, Settings, the unlock screen) asks
+    /// first, as 1.9's did; the menu's Quit does not.
+    pub fn ask_quit(&mut self) {
+        self.confirm = Some(Confirm {
+            title: "Quit kv tray?".into(),
+            text: "Quit kv tray? Agents' requests then wait for kv tui or time out. Start it again with kv tray.".into(),
+            label: "Quit".into(),
+            sends: FromPage::Quit,
+        });
     }
 
     /// The menu's line or Settings' button for the update on offer.
@@ -1748,5 +1851,84 @@ mod tests {
             }]
         );
         assert!(s.confirm.is_none());
+    }
+
+    #[test]
+    fn quit_on_the_window_asks_first_as_in_1_9() {
+        let now = Instant::now();
+        let mut s = unlocked(now);
+        s.ask_quit();
+        assert!(s.take_outbox().is_empty(), "nothing until it is confirmed");
+        assert_eq!(
+            s.confirm.as_ref().map(|c| c.title.as_str()),
+            Some("Quit kv tray?")
+        );
+        s.cancel_confirm();
+        assert!(s.take_outbox().is_empty());
+        s.ask_quit();
+        s.confirmed();
+        assert_eq!(s.take_outbox(), vec![FromPage::Quit]);
+    }
+
+    #[test]
+    fn a_closed_window_drops_its_dialogs_without_telling_the_tray() {
+        let now = Instant::now();
+        let mut s = unlocked(now);
+        s.apply(
+            ToPage::Form {
+                view: forms::describe(&forms::Form::new(
+                    "Policy",
+                    vec![Field::text("hosts", "Hosts")],
+                )),
+            },
+            now,
+        );
+        s.ask_quit();
+        s.window_closed();
+        assert!(s.form.is_none() && s.confirm.is_none());
+        // The tray dropped them itself on WindowClosed.
+        assert!(s.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn a_press_outside_closes_the_row_menu_and_its_own_button_does_not_reopen_it() {
+        let now = Instant::now();
+        let mut s = unlocked(now);
+        s.toggle_row_menu_at("aws", now);
+        // The press on aws's own ⋯: it closes on the press...
+        s.row_menu_pressed_out(now);
+        assert!(s.row_menu.is_none());
+        // ...and the click that follows does not open it again.
+        s.toggle_row_menu_at("aws", now + Duration::from_millis(100));
+        assert!(s.row_menu.is_none());
+        // A later click, or another row's, opens one.
+        s.toggle_row_menu_at("aws", now + Duration::from_secs(2));
+        assert_eq!(s.row_menu.as_deref(), Some("aws"));
+        s.row_menu_pressed_out(now);
+        s.toggle_row_menu_at("pg", now + Duration::from_millis(100));
+        assert_eq!(s.row_menu.as_deref(), Some("pg"));
+    }
+
+    #[test]
+    fn a_copy_button_says_how_the_copy_went_for_a_moment() {
+        let now = Instant::now();
+        let mut s = unlocked(now);
+        s.copy_text("share-output", "kv-share:v1:abc");
+        assert_eq!(
+            s.copy_says("share-output", "Copy", now),
+            "Copy",
+            "no answer yet"
+        );
+        s.apply(ToPage::Copied { done: true }, now);
+        assert_eq!(s.copy_says("share-output", "Copy", now), "Copied");
+        assert_eq!(s.copy_says("share-code-0", "Copy code", now), "Copy code");
+        s.tick(now + COPY_SAID_FOR);
+        assert_eq!(
+            s.copy_says("share-output", "Copy", now + COPY_SAID_FOR),
+            "Copy"
+        );
+        s.copy_text("share-output", "kv-share:v1:abc");
+        s.apply(ToPage::Copied { done: false }, now);
+        assert_eq!(s.copy_says("share-output", "Copy", now), "Not copied");
     }
 }

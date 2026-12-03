@@ -11,7 +11,7 @@
 //! after a while. It goes when the dialog closes, after a minute, when the
 //! window loses the focus or when kv locks (the state's doing).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -29,9 +29,6 @@ use super::secure_input;
 use super::state::{Confirm, Reveal, WindowState};
 use super::theme::{self, size};
 use super::widgets::{self, Button, Look, Size, Tone};
-
-/// How long a Copy button says "Copied".
-const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// The card a dialog's content sits in, `width` wide.
 fn card(width: f32, cx: &App) -> Div {
@@ -218,8 +215,6 @@ pub struct RevealView {
     field_events: Subscription,
     focused: bool,
     secure: Option<secure_input::Guard>,
-    /// Which Copy was pressed last, and when: it says "Copied" a moment.
-    copied: Option<(usize, Instant)>,
     /// The passphrase field has had the cursor put in it since it showed.
     placed: bool,
     /// Takes the keyboard once the value shows, whose passphrase field is
@@ -237,7 +232,6 @@ impl RevealView {
             field_events,
             focused: false,
             secure: None,
-            copied: None,
             placed: false,
             focus: cx.focus_handle(),
             shown_focused: false,
@@ -314,12 +308,6 @@ impl Render for RevealView {
             window.focus(&self.focus, cx);
         } else if !showing {
             self.shown_focused = false;
-        }
-        if self
-            .copied
-            .is_some_and(|(_, at)| at.elapsed() >= COPIED_FOR)
-        {
-            self.copied = None;
         }
         let close = {
             let hub = self.hub.clone();
@@ -412,8 +400,6 @@ impl Render for RevealView {
                 saves_file,
                 saved_to,
             } => {
-                let copied = self.copied.map(|(index, _)| index);
-                let this = cx.entity().downgrade();
                 let focus = self.focus.clone();
                 // The focus holder covers the window, as the overlay in it does:
                 // an absolute child takes its size from its parent.
@@ -453,12 +439,12 @@ impl Render for RevealView {
                     for (index, label) in labels.into_iter().enumerate() {
                         let value = value_of(self.hub.read(cx), index);
                         let hub = self.hub.clone();
-                        let this = this.clone();
-                        let copy_label = if copied == Some(index) {
-                            "Copied"
-                        } else {
-                            "Copy"
-                        };
+                        // Copied or Not copied once the tray answers.
+                        let copy_label = self.hub.read(cx).copy_says(
+                            &format!("reveal-{index}"),
+                            "Copy",
+                            Instant::now(),
+                        );
                         values = values.child(
                             div()
                                 .flex()
@@ -494,19 +480,6 @@ impl Render for RevealView {
                                                 .size(Size::Small)
                                                 .on_click(move |_, _, cx| {
                                                     hub.act(cx, |s| s.copy_revealed(index));
-                                                    let _ = this.update(cx, |view, cx| {
-                                                        view.copied = Some((index, Instant::now()));
-                                                        cx.notify();
-                                                        // "Copied" goes back to Copy.
-                                                        cx.spawn(async move |view, cx| {
-                                                            cx.background_executor()
-                                                                .timer(COPIED_FOR)
-                                                                .await;
-                                                            let _ = view
-                                                                .update(cx, |_, cx| cx.notify());
-                                                        })
-                                                        .detach();
-                                                    });
                                                 })
                                                 .build(cx),
                                         ),

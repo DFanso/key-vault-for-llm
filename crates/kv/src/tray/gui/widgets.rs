@@ -363,6 +363,22 @@ impl Tone {
 /// much negative margin, so the ring shows whole and nothing moves.
 pub const RING_ROOM: f32 = 4.0;
 
+/// Esc in a search `field` that has the cursor and holds text: the text
+/// goes, and the window stays (as in 1.9). Whether it did.
+pub fn clear_on_escape(
+    field: &gpui::Entity<gpui_component::input::InputState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    use gpui::Focusable;
+    let state = field.read(cx);
+    if state.value().is_empty() || !state.focus_handle(cx).is_focused(window) {
+        return false;
+    }
+    field.update(cx, |field, cx| field.set_value("", window, cx));
+    true
+}
+
 pub fn chip(label: impl Into<SharedString>, tone: Tone, icon: Option<KvIcon>, cx: &App) -> Div {
     let p = theme::current(cx);
     let (bg, fg, edge) = tone.colours(p);

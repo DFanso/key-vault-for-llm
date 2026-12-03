@@ -194,7 +194,7 @@ pub fn render(hub: &Hub, cx: &App) -> AnyElement {
         "Agents' requests then wait for kv tui or time out.",
         Button::new("settings-quit", "Quit")
             .look(Look::Danger)
-            .on_click(move |_, _, cx| quit.act(cx, WindowState::quit))
+            .on_click(move |_, _, cx| quit.act(cx, WindowState::ask_quit))
             .build(cx),
         cx,
     ));
@@ -294,6 +294,10 @@ pub fn update_dialog(hub: &Hub, cx: &App) -> Option<AnyElement> {
     let state = hub.read(cx);
     let dialog = state.update_dialog.clone()?;
     let updating = state.updating;
+    // An update that went in but whose tray did not start again leaves
+    // nothing to install: Update goes grey and Not now becomes Close, as
+    // in 1.9.
+    let on_offer = state.update.is_some();
     let (notes, cancel, ok) = (hub.clone(), hub.clone(), hub.clone());
     Some(dialogs::over("update", 460.0, cx, |card| {
         card.child(dialogs::head(
@@ -358,7 +362,7 @@ pub fn update_dialog(hub: &Hub, cx: &App) -> Option<AnyElement> {
         .child(
             dialogs::actions()
                 .child(
-                    Button::new("update-cancel", "Not now")
+                    Button::new("update-cancel", if on_offer { "Not now" } else { "Close" })
                         .look(Look::Outline)
                         .disabled(updating)
                         .on_click(move |_, _, cx| cancel.act(cx, WindowState::close_update))
@@ -368,7 +372,7 @@ pub fn update_dialog(hub: &Hub, cx: &App) -> Option<AnyElement> {
                     Button::new("update-ok", "Update")
                         .icon(KvIcon::Download)
                         .look(Look::Primary)
-                        .disabled(updating)
+                        .disabled(updating || !on_offer)
                         .on_click(move |_, _, cx| ok.act(cx, WindowState::install_update))
                         .build(cx),
                 ),
