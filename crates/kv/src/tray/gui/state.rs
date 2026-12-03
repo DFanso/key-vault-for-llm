@@ -206,6 +206,9 @@ pub struct WindowState {
     /// Settings asked for a check, which has not answered yet.
     pub checking: bool,
     pub checked: Option<Checked>,
+    /// The system's file panel is open, over the window: it keeps the
+    /// window up while it has the focus.
+    pub picking: bool,
     /// What to send to the tray, in order.
     outbox: Vec<FromPage>,
 }
@@ -241,6 +244,7 @@ impl Default for WindowState {
             updating: false,
             checking: false,
             checked: None,
+            picking: false,
             outbox: Vec::new(),
         }
     }

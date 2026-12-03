@@ -7,8 +7,8 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, img, px,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, img, px,
 };
 use gpui_component::Icon;
 use gpui_component::scroll::ScrollableElement;
@@ -356,6 +356,12 @@ impl Render for AppView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    // A press on a button is the button's, not a move: it
+                    // stops here (macOS), and the buttons hide the bar's
+                    // drag area behind them (Windows).
+                    .id("top-buttons")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         round("settings", KvIcon::Settings, "Settings")
                             .on_click(move |_, _, cx| settings.act(cx, |s| s.go(Screen::Settings))),
@@ -369,6 +375,15 @@ impl Render for AppView {
                             .ml(px(14.0))
                             .on_click(move |_, _, _| hide()),
                     )
+            })
+            // The window has no frame on macOS and Windows, so the top bar
+            // is its handle, as the page's was in 1.9: pressing on it,
+            // outside its buttons, moves the window, which then stays up
+            // where the user put it.
+            // macOS moves it from the press; Windows from the drag area.
+            .when(cfg!(not(target_os = "linux")), |bar| {
+                bar.window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             });
 
         let tab = |index: usize, icon: KvIcon, label: &'static str, count: usize| {

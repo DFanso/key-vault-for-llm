@@ -4459,6 +4459,7 @@ dependencies = [
  "png",
  "postgres-protocol",
  "ratatui",
+ "raw-window-handle",
  "rcgen",
  "redis",
  "reqwest",

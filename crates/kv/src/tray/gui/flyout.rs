@@ -63,7 +63,9 @@ pub enum Blur {
     Nothing,
 }
 
-/// Whether the flyout shows, and when it last showed and hid.
+/// Whether kv's window shows, and when it last showed and hid: the flyout,
+/// or on macOS and Windows the full window, which pops up and hides as the
+/// flyout does (as 1.9's one window did).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FlyoutState {
     open: bool,
@@ -107,6 +109,15 @@ impl FlyoutState {
             self.hide(now);
             Blur::Hide
         }
+    }
+
+    /// Whether it has shown long enough at `now` that a change is the
+    /// user's, not its own opening.
+    pub fn settled(&self, now: Instant) -> bool {
+        self.open
+            && self
+                .shown_at
+                .is_none_or(|shown| now.saturating_duration_since(shown) >= SETTLE)
     }
 
     /// The flyout showed at `now`, from a click or because the worker
@@ -225,6 +236,44 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    #[test]
+    fn the_window_settles_before_a_move_counts_as_the_users() {
+        let mut shown = FlyoutState::default();
+        let t = t0();
+        assert!(!shown.settled(t), "not showing");
+        shown.shown(t);
+        assert!(!shown.settled(t + Duration::from_millis(100)), "placing it");
+        assert!(shown.settled(t + SETTLE));
+        shown.hide(t + SETTLE);
+        assert!(!shown.settled(t + SETTLE * 2));
+    }
+
+    #[test]
+    fn the_full_window_hides_on_a_click_elsewhere_unless_something_keeps_it() {
+        let mut shown = FlyoutState::default();
+        let t = t0();
+        shown.shown(t);
+        // Its own opening takes the focus about; that is not the user.
+        assert_eq!(shown.blur(t, Stays::default()), Blur::Nothing);
+        let later = t + SETTLE;
+        let moved = Stays {
+            moved: true,
+            ..Stays::default()
+        };
+        assert_eq!(shown.blur(later, moved), Blur::Stay);
+        let picking = Stays {
+            picking: true,
+            ..Stays::default()
+        };
+        assert_eq!(shown.blur(later, picking), Blur::Stay);
+        assert_eq!(shown.blur(later, Stays::default()), Blur::Hide);
+        // The click on the icon that took the focus does not reopen it.
+        assert_eq!(
+            shown.click(later + Duration::from_millis(50)),
+            Click::Nothing
+        );
     }
 
     #[test]

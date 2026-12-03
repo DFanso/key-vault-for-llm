@@ -87,6 +87,8 @@ pub fn picked(state: &mut WindowState, what: PickFor, read: Result<(String, Secr
 
 /// Opens the system's file panel and sends what is picked on.
 pub fn pick(hub: Hub, what: PickFor, cx: &mut App) {
+    // The panel takes the focus: the window stays up until it closes.
+    hub.act(cx, |s| s.picking = true);
     let answer = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -94,7 +96,9 @@ pub fn pick(hub: Hub, what: PickFor, cx: &mut App) {
         prompt: None,
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let path: PathBuf = match answer.await {
+        let answer = answer.await;
+        cx.update(|cx| hub.act(cx, |s| s.picking = false));
+        let path: PathBuf = match answer {
             Ok(Ok(Some(paths))) => match paths.into_iter().next() {
                 Some(path) => path,
                 None => return,

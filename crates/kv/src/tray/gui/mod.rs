@@ -6,8 +6,13 @@
 //!
 //! On macOS and Windows a click on the icon opens the flyout, a small
 //! window beside it (`WindowKind::PopUp`), and Open kv opens the full
-//! window, a normal one. Linux has no flyout: an AppIndicator has no
-//! clicks, so its menu is all there is, and Open kv opens the full window.
+//! window. As in 1.9, the full window has no frame and opens under the
+//! icon; it hides when the user clicks elsewhere or presses Esc, unless
+//! something keeps it up (`Stays`: a dialog, the file panel, a device
+//! prompt, or the user moved it by its top bar). Linux has no flyout: an
+//! AppIndicator has no clicks, so its menu is all there is, and Open kv
+//! opens the full window, an ordinary one, since a Wayland window cannot
+//! place itself.
 
 pub mod app;
 pub mod approvals;
@@ -106,6 +111,8 @@ pub enum UiEvent {
     Intent(menu::Intent),
     /// The user closed the full window.
     Closed,
+    /// The full window's place or size changed: the user moved it.
+    Moved,
     /// The tray icon could not be shown (Linux, from its GTK thread).
     #[cfg(target_os = "linux")]
     TrayFailed(String),
@@ -304,7 +311,13 @@ impl Shell {
                         self.want_menu = true;
                         let _ = self.actions.send(Action::Menu);
                     }
-                    Click::Hide => self.close_flyout(cx),
+                    // Whichever shows: the flyout, or the full window.
+                    Click::Hide => {
+                        self.close_flyout(cx);
+                        if self.full_window.is_some() {
+                            self.hide_full(now, cx);
+                        }
+                    }
                     Click::Nothing => {}
                 }
             }
@@ -362,10 +375,12 @@ impl Shell {
                 }
             }
             UiEvent::Activated { active: true, .. } => self.stays.gained_focus(),
+            // The flyout's own, while it shows: once the full window has
+            // taken over, the state is the full window's.
             UiEvent::Activated {
                 flyout: true,
                 active: false,
-            } => {
+            } if self.full_window.is_none() => {
                 self.stays.busy = self.hub.read(cx).busy();
                 match self.flyout.blur(now, self.stays) {
                     Blur::Hide => self.close_flyout(cx),
@@ -375,18 +390,41 @@ impl Shell {
                     Blur::Nothing => {}
                 }
             }
+            UiEvent::Activated {
+                flyout: true,
+                active: false,
+            } => {}
             // The full window stays where the user put it, but a value on
             // show goes when they leave it.
+            // Linux: the full window is an ordinary one and stays where the
+            // user put it, but a value on show goes when they leave it.
+            #[cfg(target_os = "linux")]
             UiEvent::Activated {
                 flyout: false,
                 active: false,
             } => self.page(ToPage::Blurred, now, cx),
-            UiEvent::Intent(menu::Intent::HideWindow) => {
-                if let Some(full) = self.full_window.take() {
-                    let _ = full.update(cx, |_, window, _| window.remove_window());
+            // macOS and Windows: it hides as the flyout does, as in 1.9.
+            #[cfg(not(target_os = "linux"))]
+            UiEvent::Activated {
+                flyout: false,
+                active: false,
+            } => {
+                let state = self.hub.read(cx);
+                self.stays.busy = state.busy();
+                self.stays.picking = state.picking;
+                match self.flyout.blur(now, self.stays) {
+                    Blur::Hide => self.hide_full(now, cx),
+                    Blur::Stay => self.page(ToPage::Blurred, now, cx),
+                    Blur::Nothing => {}
                 }
-                self.closed(now, cx);
             }
+            // Placing it as it opens is not the user's doing.
+            UiEvent::Moved => {
+                if self.full_window.is_some() && self.flyout.settled(now) {
+                    self.stays.moved = true;
+                }
+            }
+            UiEvent::Intent(menu::Intent::HideWindow) => self.hide_full(now, cx),
             UiEvent::Closed => {
                 self.full_window = None;
                 self.closed(now, cx);
@@ -415,6 +453,15 @@ impl Shell {
                 cx.quit();
             }
         }
+    }
+
+    /// Takes the full window away (Esc, Hide, a click elsewhere, a click
+    /// on the icon).
+    fn hide_full(&mut self, now: Instant, cx: &mut App) {
+        if let Some(full) = self.full_window.take() {
+            let _ = full.update(cx, |_, window, _| window.remove_window());
+        }
+        self.closed(now, cx);
     }
 
     /// The full window is gone: a value it showed goes, and the worker
@@ -452,6 +499,7 @@ impl Shell {
                 ..Default::default()
             },
             |window, cx| {
+                frameless(window);
                 let view = cx.new(|cx| KvWindow::new(true, events, hub, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
@@ -474,6 +522,9 @@ impl Shell {
     /// opened from the background (Windows), stays behind the one in front.
     fn open_full(&mut self, cx: &mut App) {
         cx.activate(true);
+        // It shows from now; on macOS and Windows it hides on a click
+        // elsewhere as the flyout does, once it has settled.
+        self.flyout.shown(Instant::now());
         if let Some(full) = self.full_window
             && full
                 .update(cx, |_, window, _| window.activate_window())
@@ -484,21 +535,9 @@ impl Shell {
         let events = self.events.clone();
         let hub = self.hub.clone();
         let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(flyout::FULL.0 as f32), px(flyout::FULL.1 as f32)),
-                    cx,
-                ))),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("kv".into()),
-                    ..Default::default()
-                }),
-                focus: true,
-                app_id: Some("kv".into()),
-                ..Default::default()
-            },
+            full_options(self.window_bounds(flyout::FULL, cx)),
             |window, cx| {
+                frameless(window);
                 let view = cx.new(|cx| KvWindow::new(false, events, hub, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
@@ -530,18 +569,100 @@ impl Shell {
         notify::tray(format!("kv's window could not open: {error}"));
     }
 
-    /// Where the flyout goes, in GPUI's logical pixels; centred on the main
-    /// screen when the icon's place is unknown.
+    /// Where the flyout goes.
     fn flyout_bounds(&self, cx: &App) -> Option<Bounds<gpui::Pixels>> {
-        let wanted = flyout::menu_size(self.update_line);
-        let placed = self.anchor.and_then(|at| place_flyout(at, wanted));
-        Some(match placed {
+        Some(self.window_bounds(flyout::menu_size(self.update_line), cx))
+    }
+
+    /// Where a window of `wanted` size goes beside the icon, in GPUI's
+    /// logical pixels, as 1.9 placed its window: under the menu bar
+    /// (macOS), beside the notification area (Windows). Centred on the
+    /// main screen when the icon's place is unknown, and always on Linux.
+    fn window_bounds(&self, wanted: (f64, f64), cx: &App) -> Bounds<gpui::Pixels> {
+        // macOS without a click yet (Open kv from the menu or a
+        // notification): the pointer, as in 1.9.
+        #[cfg(target_os = "macos")]
+        let anchor = self.anchor.or_else(|| Some(pointer()));
+        #[cfg(not(target_os = "macos"))]
+        let anchor = self.anchor;
+        let placed = anchor.and_then(|at| place_flyout(at, wanted));
+        match placed {
             Some(placed) => Bounds {
                 origin: point(px(placed.x as f32), px(placed.y as f32)),
                 size: size(px(placed.width as f32), px(placed.height as f32)),
             },
             None => Bounds::centered(None, size(px(wanted.0 as f32), px(wanted.1 as f32)), cx),
-        })
+        }
+    }
+}
+
+/// The full window's options. macOS and Windows: no frame, a fixed size,
+/// the top bar as its handle (`app::AppView`), as 1.9's window was.
+/// Linux: an ordinary window with the system's title bar, which the
+/// compositor places (and a tiling one tiles).
+fn full_options(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        focus: true,
+        app_id: Some("kv".into()),
+        ..Default::default()
+    };
+    if cfg!(target_os = "linux") {
+        WindowOptions {
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("kv".into()),
+                ..Default::default()
+            }),
+            ..options
+        }
+    } else {
+        WindowOptions {
+            titlebar: None,
+            is_resizable: false,
+            is_minimizable: false,
+            app_owns_titlebar_drag: true,
+            ..options
+        }
+    }
+}
+
+/// Takes what is left of the system's frame off one of kv's windows:
+/// macOS keeps the three window buttons on a window without a title bar,
+/// so they hide; Windows rounds the corners of a frameless window only
+/// when asked, as 1.9 did.
+fn frameless(window: &mut Window) {
+    #[cfg(target_os = "macos")]
+    window.set_native_titlebar_visibility(false);
+    #[cfg(windows)]
+    round_corners(window);
+    #[cfg(target_os = "linux")]
+    let _ = window;
+}
+
+#[cfg(windows)]
+fn round_corners(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let round = DWMWCP_ROUND;
+    // SAFETY: the window is alive while `window` is borrowed, and the
+    // attribute is a 4-byte value read from `round`, which outlives the
+    // call.
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&round as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -658,6 +779,7 @@ struct KvWindow {
     _activation: gpui::Subscription,
     _appearance: gpui::Subscription,
     _redraw: gpui::Subscription,
+    _bounds: Option<gpui::Subscription>,
 }
 
 impl KvWindow {
@@ -692,6 +814,12 @@ impl KvWindow {
                 true
             });
         }
+        let bounds = (!flyout).then(|| {
+            let moved = events.clone();
+            cx.observe_window_bounds(window, move |_, _, _| {
+                let _ = moved.send(UiEvent::Moved);
+            })
+        });
         Self {
             flyout,
             hub,
@@ -702,6 +830,7 @@ impl KvWindow {
             _activation: activation,
             _appearance: appearance,
             _redraw: redraw,
+            _bounds: bounds,
         }
     }
 }
