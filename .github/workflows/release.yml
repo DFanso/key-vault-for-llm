@@ -127,6 +127,12 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
+      - name: "Bring Rust up to the newest stable"
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+        shell: "bash"
       - name: "Sign kv with the hardened runtime (macOS)"
         if: "runner.os == 'macOS'"
         run: |
