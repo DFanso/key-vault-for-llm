@@ -540,6 +540,9 @@ impl Render for FormDialog {
                     .id("form-fields")
                     .max_h(px(400.0))
                     .overflow_y_scroll()
+                    // It clips: room for a focused field's ring.
+                    .p(px(widgets::RING_ROOM))
+                    .m(px(-widgets::RING_ROOM))
                     .child(fields),
             )
             .when_some(error, |card, error| {

@@ -357,6 +357,12 @@ impl Tone {
 }
 
 /// A small pill of text in `tone`, with an icon (`.chip`).
+/// The room a focused input's ring takes outside it: gpui-component draws
+/// a 3 px ring beyond the 1 px border. A container that clips (one that
+/// scrolls) and holds inputs gets this much padding, taken back with as
+/// much negative margin, so the ring shows whole and nothing moves.
+pub const RING_ROOM: f32 = 4.0;
+
 pub fn chip(label: impl Into<SharedString>, tone: Tone, icon: Option<KvIcon>, cx: &App) -> Div {
     let p = theme::current(cx);
     let (bg, fg, edge) = tone.colours(p);
