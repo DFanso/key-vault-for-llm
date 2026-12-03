@@ -67,8 +67,8 @@ the secret replaced by `[kv:github]` wherever it would have appeared.
 - **Share without pasting:** pass a secret to a colleague's vault through any
   chat, sealed so only their kv can open it.
 - **Touch ID and Windows Hello** instead of typing the passphrase.
-- **A single binary** with a terminal UI and, on macOS and Windows, a menu bar
-  app.
+- **A single binary** with a terminal UI and a menu bar app, on macOS,
+  Windows and Linux.
 
 ## Install
 
@@ -85,18 +85,49 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/DFanso/key-vault-f
 ```
 
 Both install `kv` into `~/.cargo/bin`. Check it worked with `kv --version`.
+On Linux, install the [desktop libraries](#linux-prerequisites) first.
 
 <details>
 <summary>Build from source instead</summary>
 
-Clone the repository and run (Rust 1.90 or later):
+Clone the repository and run (Rust 1.100 or later, the newest stable; on
+Linux, also the build packages below):
 
 ```sh
 cargo install --path crates/kv
 ```
 
+On Linux the build needs the development packages:
+
+```sh
+# Debian, Ubuntu
+sudo apt install libgtk-3-dev libayatana-appindicator3-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libxdo-dev
+```
+
 A kv built from source doesn't update itself; build it again to update.
 </details>
+
+### Linux prerequisites
+
+kv is one binary with its window built in, so on Linux **every kv command
+needs the desktop libraries**, `kv daemon`, `kv mcp` and `kv --version`
+included, on servers and in containers too. Most desktop installs already
+have them:
+
+```sh
+# Debian, Ubuntu
+sudo apt install libgtk-3-0 libayatana-appindicator3-1 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers fontconfig
+# Fedora
+sudo dnf install gtk3 libayatana-appindicator-gtk3 libxkbcommon libxkbcommon-x11 libxcb libwayland-client vulkan-loader mesa-vulkan-drivers fontconfig
+```
+
+Without them kv doesn't start, and the error comes from the system's loader,
+not from kv: `error while loading shared libraries: libxcb.so.1: cannot open
+shared object file`. (On Ubuntu 24.04, apt installs `libgtk-3-0t64` for
+`libgtk-3-0`.)
+
+Picking a file in kv's window (import, a file handle, a `.kvshare`) uses the
+desktop's file chooser through `xdg-desktop-portal`, which desktops ship with.
 
 ## Quick start
 
@@ -282,7 +313,7 @@ shows a desktop notification. Answer in whichever place suits you:
 | Where | How |
 |---|---|
 | **`kv tui`**, in a terminal | `a` allow once · `s` allow for the rest of the agent's session · `d` deny · `D` deny and block the handle |
-| **`kv tray`**, the menu bar icon (macOS, Windows) | its menu shows what's waiting; its window does everything the TUI does |
+| **`kv tray`**, the menu bar icon (macOS, Windows, Linux) | its menu shows what's waiting; its window does everything the TUI does |
 | **The notification** (macOS) | its Allow and Deny buttons |
 
 If an agent finds the vault locked, kv tells you and the call waits 30 seconds
@@ -292,8 +323,7 @@ for you to unlock it.
 
 ### kv's window
 
-On macOS and Windows, click the key icon for a small menu, then **Open kv**
-for the full window: approvals, handles, sharing, the audit log and settings
+Click the key icon for a small menu, then **Open kv** for the full window: approvals, handles, sharing, the audit log and settings
 in one place.
 
 <p align="center">
@@ -306,6 +336,23 @@ in one place.
 | **Home:** what needs you, quick actions and the latest activity. | **Handles:** fill in agents' requests, add, edit, show or remove handles. |
 | ![New handle asks what the agent will use the secret for](docs/images/tray-new-handle.png) | ![Audit: each use of a handle, allowed or denied, with the request it made](docs/images/tray-audit.png) |
 | **New handle:** starts from what the agent will use it for, so you needn't know kv's kinds. | **Audit:** every use of every handle, searchable, without values. |
+
+#### kv tray on Linux
+
+kv tray shows its icon through the desktop's StatusNotifierItem tray (KDE,
+Xfce, Cinnamon, Waybar and most others).
+
+- **GNOME** has no tray of its own: install the AppIndicator extension
+  (`gnome-shell-extension-appindicator`). Without a tray, `kv tray` opens its
+  window when it starts, since there is no icon to click.
+- **Tiling Wayland compositors** tile kv's small windows unless told to float
+  them. Hyprland: `windowrulev2 = float, class:^(kv)$`. sway:
+  `for_window [app_id="kv"] floating enable`.
+- **On X11, any program on the display can read what you type**, the
+  passphrase field included. That is how X11 works, and it is as true of a
+  terminal running `kv tui`. Wayland keeps programs apart.
+- libayatana-appindicator prints a deprecation warning each time kv tray
+  starts. It is harmless.
 
 More in [docs/approvals.md](docs/approvals.md): the TUI's keys, the window,
 showing a value, and notification settings (`KV_NOTIFY`, `KV_NOTIFY_SOUND`,
@@ -355,7 +402,7 @@ before you use Windows Hello where agents run unattended.
 | `kv rm <name>` | Remove a handle |
 | `kv import .env` | Turn a `.env` or JSON settings file into one handle |
 | `kv tui` | Approve requests, manage handles, read the audit log |
-| `kv tray` | The menu bar icon and kv's window (macOS, Windows) |
+| `kv tray` | The menu bar icon and kv's window |
 | `kv passwd` | Change the passphrase (also rotates the vault key) |
 | `kv update` | Install the latest release |
 | `kv stop` | Lock the vault and stop the daemon |
@@ -425,7 +472,8 @@ keep both, and kv's sockets, in one folder of your choosing.
 
 kv is built for your own machine, with you there to approve. Handles in
 `auto` mode work without anyone watching, but read
-[docs/security.md](docs/security.md) before you leave agents unattended.
+[docs/security.md](docs/security.md) before you leave agents unattended. On
+Linux, a server needs the [desktop libraries](#linux-prerequisites) too.
 </details>
 
 <details>

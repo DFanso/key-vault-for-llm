@@ -1,8 +1,8 @@
 //! The Copy button in kv's window. On Windows the tray puts the value on
 //! the clipboard itself, marked to stay out of clipboard history and the
 //! cloud clipboard, and empties the clipboard after `CLEAR_AFTER` unless
-//! something else was copied since. Elsewhere the page copies the value
-//! and nothing clears it; clearing on macOS is a follow-up.
+//! something else was copied since. On macOS and Linux the window copies
+//! through GPUI and clears the same way (`tray::gui::copied`).
 
 use std::time::Duration;
 

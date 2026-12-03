@@ -33,9 +33,8 @@ To turn these off, set `KV_UPDATE_CHECK=off`:
 
 `kv update` and `kv update --check` still check when you run them.
 
-On macOS and Windows, `kv update` will not run while the tray is running. It
-points you to the tray's menu instead, so the tray restarts on the new
-version. On Linux there is no tray; `kv update` installs directly.
+`kv update` will not run while the tray is running. It points you to the
+tray's menu instead, so the tray restarts on the new version.
 
 kv trusts the latest release on GitHub (`DFanso/key-vault-for-llm`) and
 nothing else: no setting changes where it looks. It downloads the archive for
@@ -47,6 +46,18 @@ After an update the vault is locked, so run `kv unlock`. On macOS, the new
 kv binary can no longer read the Touch ID key until you allow it once; see
 [Touch ID and Windows Hello](touch-id.md) and choose Always
 Allow.
+
+## Upgrading to 2.0
+
+- kv draws its window itself. Windows no longer needs the WebView2 Runtime.
+- kv tray runs on Linux too, and on Linux **every kv command now needs the
+  desktop libraries** (GTK 3, libayatana-appindicator, xkbcommon, xcb,
+  Wayland and Vulkan), servers and containers included. Install them first,
+  with the apt or dnf line in the README's
+  [Linux prerequisites](../README.md#linux-prerequisites); without them kv
+  doesn't start and the loader names the missing library.
+- Building from source needs Rust 1.100 or later.
+- The downloads are larger (about 10 to 14 MB per archive).
 
 ## Upgrading from 1.9.4 or earlier
 

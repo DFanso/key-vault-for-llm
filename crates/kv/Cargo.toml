@@ -1,6 +1,6 @@
 [package]
 name = "kv"
-version = "1.9.6"
+version = "2.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,6 +23,10 @@ dirs = "7.0"
 futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
 humantime = "2"
+# Share requests' times in the user's own time zone (Shares), as 1.9's page
+# showed them. Already built under GPUI and gpui-component with this
+# feature; no new crate.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 kv-core = { path = "../kv-core" }
 notify-rust = "4.18"
 percent-encoding = "2.3"
@@ -50,7 +54,7 @@ zeroize = "1.9"
 block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSColor", "NSEvent", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSColor", "NSEvent", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSError", "NSSet", "NSString", "NSURL"] }
 objc2-local-authentication = { version = "0.3", features = ["LAContext", "block2"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
@@ -74,16 +78,44 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 png = "0.18"
 security-framework = "3"
 
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-tao = "0.37"
+# kv tray's window, drawn by kv in GPUI with gpui-kit's widgets. Every
+# gpui-kit and gpui-pre crate is pinned exactly and bumped only together, in
+# a PR of its own (docs/superpowers/specs/2026-12-02-kv-gpui-window-design.md
+# §7; script/check-gpui-snapshot.py). No optional gpui-kit feature.
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-component = { version = "=0.12.0", default-features = false, features = ["gpui-pre"] }
+# The icons gpui-component's widgets draw; kv's own come from crates/kv/assets.
+gpui-kit-assets = { version = "=0.12.0", default-features = false, features = ["gpui-pre"] }
 tray-icon = "0.26"
-# kv's window. No default features: they are Linux's, and `devtools` stays
-# off.
-wry = { version = "0.57", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies.gpui_platform]
+package = "gpui-pre-platform"
+version = "=0.3.15"
+default-features = false
+features = ["font-kit"]
+
+[target.'cfg(windows)'.dependencies.gpui_platform]
+package = "gpui-pre-platform"
+version = "=0.3.15"
+default-features = false
+
+[target.'cfg(target_os = "linux")'.dependencies.gpui_platform]
+package = "gpui-pre-platform"
+version = "=0.3.15"
+default-features = false
+features = ["x11", "wayland"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # fork for the daemon's listener process (see ipc::bind_with_listener_process).
 libc = "0.2"
+# kv tray's icon on Linux runs on a GTK thread of its own (tray-icon's
+# StatusNotifierItem through libayatana-appindicator).
+gtk = "0.18"
+# One NameHasOwner call: is there a tray (StatusNotifierWatcher) to show
+# the icon in? Plain GNOME has none. The zbus notify-rust already uses,
+# with no feature it does not already have.
+zbus = { version = "6.3", default-features = false, features = ["default-rt", "proxy"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }
@@ -105,9 +137,13 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
 ] }
 windows-future = "0.3"
+# The full window's HWND, to round its corners as 1.9 did. Already under
+# GPUI and gpui-kit; no new crate.
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Console",
@@ -117,6 +153,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

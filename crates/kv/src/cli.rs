@@ -86,8 +86,9 @@ enum Command {
     Mcp,
     /// Approve agent requests, see handles and lock the vault in a terminal UI
     Tui,
-    /// Show waiting agent requests in the menu bar (macOS) or the
-    /// notification area (Windows) and answer them from its menu
+    /// Show waiting agent requests in the menu bar (macOS), the
+    /// notification area (Windows) or the desktop's tray (Linux) and answer
+    /// them from its menu
     Tray {
         /// Start kv tray at login, or stop doing so: on or off. Changes the
         /// login item and exits.
@@ -1094,7 +1095,7 @@ async fn update(paths: &Paths, check_only: bool, yes: bool) -> Result<()> {
     let failed = |e: update::UpdateError| CliError(e.to_string());
     let current = update::current_version();
     if !check_only {
-        if cfg!(any(target_os = "macos", windows)) && crate::tray::is_running(paths) {
+        if crate::tray::is_running(paths) {
             return Err(CliError(
                 "kv tray is running: update from its menu (Update to kv X.Y.Z…) so it restarts \
                  on the new version."

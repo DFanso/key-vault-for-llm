@@ -17,6 +17,8 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# Shown by the shell installer after it installs kv.
+install-success-msg = "kv is installed. On Linux, kv needs the desktop libraries listed at https://github.com/DFanso/key-vault-for-llm#linux-prerequisites"
 # Release builds may update themselves; source builds may not.
 features = ["release-build"]
 # Steps before each build: on macOS, sign kv with the hardened runtime.
@@ -33,3 +35,15 @@ github-build-setup = "../build-setup.yml"
 # default ("The configuration 'macos-14-arm64-us-default' is not supported").
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15"
+
+# kv links GTK and GPUI's X11/Wayland backends on Linux: the build machines
+# need the development packages. Users need the runtime libraries; the shell
+# installer says so (README "Linux prerequisites").
+[dist.dependencies.apt]
+libgtk-3-dev = "*"
+libayatana-appindicator3-dev = "*"
+libxkbcommon-dev = "*"
+libxkbcommon-x11-dev = "*"
+libwayland-dev = "*"
+libfontconfig-dev = "*"
+libxdo-dev = "*"

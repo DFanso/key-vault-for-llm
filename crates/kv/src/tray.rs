@@ -1,16 +1,18 @@
-//! `kv tray`: a menu bar (macOS) or notification area (Windows) icon that
-//! shows waiting agent requests and answers them from its menu, and kv's
-//! window, where the vault is unlocked and handles are managed without
-//! `kv tui`.
+//! `kv tray`: a menu bar (macOS), notification area (Windows) or
+//! AppIndicator (Linux) icon that shows waiting agent requests and answers
+//! them from its menu, and kv's window, where the vault is unlocked and
+//! handles are managed without `kv tui`.
 
 #[cfg(target_os = "macos")]
 pub mod bundle;
 pub mod clipboard;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub mod gui;
 pub mod icon;
 pub mod login;
 pub mod model;
 pub mod notices;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod ui;
 pub mod update;
 pub mod window;
@@ -39,22 +41,36 @@ pub struct AfterUpdate {
 /// tray an update replaced started this one: it waits for the lock a
 /// little, says the update is done, and says it is up once its icon shows.
 pub fn run(paths: Paths, after_update: Option<AfterUpdate>) -> io::Result<()> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
         let lock = match after_update {
             Some(_) => lock_single_retry(&paths, AFTER_UPDATE_WAIT)?,
             None => lock_single(&paths)?,
         };
+        // GPUI would start headless and show nothing, or panic on a
+        // display it cannot use: say so first.
+        #[cfg(target_os = "linux")]
+        if !has_desktop_session(|name| std::env::var_os(name)) {
+            return Err(io::Error::other("kv tray needs a desktop session"));
+        }
         ui::run(paths, lock, after_update)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (paths, after_update);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "kv tray runs on macOS and Windows only",
+            "kv tray runs on macOS, Windows and Linux only",
         ))
     }
+}
+
+/// Whether there is a desktop to show the tray on: an X11 display or a
+/// Wayland one. `var` reads the environment.
+pub fn has_desktop_session(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// `kv tray-notices`: kv.app's notification helper, which `kv tray` starts.

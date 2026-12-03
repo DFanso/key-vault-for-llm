@@ -48,13 +48,15 @@ newest entries of the audit log. `L` locks the vault, `q` quits.
 
 ## From the menu bar
 
-On macOS and Windows, `kv tray` puts a key in the menu bar (the notification
-area on Windows) that shows whether the vault is locked and how many
+`kv tray` puts a key in the menu bar (the notification area on Windows, the
+desktop's tray on Linux; see [kv tray on Linux](../README.md#kv-tray-on-linux))
+that shows whether the vault is locked and how many
 requests are waiting, and answers them from its menu:
 
 ```sh
 kv tray &                     # or start it at login:
 kv tray --login on            # --login off removes the login item
+                              # (on Linux, an entry in ~/.config/autostart)
 ```
 
 Unlock the tray from its menu with Touch ID or Windows Hello (set up with
@@ -130,8 +132,9 @@ system), turns the login item on or off, locks the vault and quits the tray.
 The menu and the window share one session; hiding the window keeps it, and
 Lock (in either) ends it. kv's window only opens from the tray icon or its
 menu. Treat a kv window that appears on its own, asking for your passphrase,
-as fake. On Windows the window needs the Microsoft Edge WebView2 Runtime,
-which Windows 10 and 11 normally have.
+as fake. kv draws the window itself, with the GPU: on Windows it needs
+Direct3D 11 (feature level 10.1 or higher), which any recent PC has; without
+it the menu still works and a notification says why.
 
 <p align="center">
   <img src="images/tray-menu.png" width="300" alt="The tray's menu beside the icon: three requests waiting, Open kv, Lock kv, Start at login and Quit kv tray">

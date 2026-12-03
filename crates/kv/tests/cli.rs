@@ -690,24 +690,24 @@ fn kv_run_reports_a_refusal_and_fails() {
     assert!(stderr.starts_with("kv run: unknown_handle"), "{stderr}");
 }
 
-/// One `kv tray` at a time; other platforms have no tray at all.
+/// One `kv tray` at a time.
 #[test]
 fn a_second_tray_refuses_to_start() {
     let kv = Kv::new();
     let _held = kv::tray::lock_single(&kv.paths()).unwrap();
     let stderr = kv.fails(&["tray"], "");
-    if cfg!(any(target_os = "macos", windows)) {
-        assert!(stderr.contains("kv tray is already running"), "{stderr}");
-    } else {
-        assert!(
-            stderr.contains("kv tray runs on macOS and Windows only"),
-            "{stderr}"
-        );
-        let stderr = kv.fails(&["tray", "--login", "on"], "");
-        assert!(
-            stderr.contains("kv tray runs on macOS and Windows only"),
-            "{stderr}"
-        );
+    assert!(stderr.contains("kv tray is already running"), "{stderr}");
+}
+
+#[test]
+fn kv_tray_needs_a_desktop_session() {
+    let none = |_: &str| None;
+    assert!(!kv::tray::has_desktop_session(none));
+    let empty = |_: &str| Some(std::ffi::OsString::new());
+    assert!(!kv::tray::has_desktop_session(empty));
+    for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
+        let one = |asked: &str| (asked == name).then(|| ":0".into());
+        assert!(kv::tray::has_desktop_session(one), "{name}");
     }
 }
 
