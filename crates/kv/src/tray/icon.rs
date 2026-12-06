@@ -8,7 +8,10 @@
 use super::model::IconState;
 
 /// The tray icon's width and height in pixels.
-pub const SIZE: u32 = 32;
+pub const SIZE: u32 = if cfg!(target_os = "macos") { 64 } else { 32 };
+
+/// The mark's size in the tray canvas on macOS.
+const MARK: u32 = if cfg!(target_os = "macos") { 48 } else { SIZE };
 
 /// The window icon's width and height in pixels.
 pub const LOGO_SIZE: u32 = 64;
@@ -28,13 +31,19 @@ pub fn rgba(state: IconState) -> Vec<u8> {
         IconState::Unlocked | IconState::Waiting(_) => (VIOLET, 1.0),
     };
     let template = cfg!(target_os = "macos");
-    draw(
-        SIZE,
+    let mark_size = if template { MARK } else { SIZE };
+    let mark = draw(
+        mark_size,
         tile,
         alpha,
         matches!(state, IconState::Waiting(_)),
         template,
-    )
+    );
+    if mark_size == SIZE {
+        mark
+    } else {
+        centered(&mark, mark_size, SIZE)
+    }
 }
 
 /// The mark in colour, unlocked, as RGBA rows of `LOGO_SIZE` pixels: for
@@ -47,14 +56,17 @@ pub fn logo_rgba() -> Vec<u8> {
 /// macOS gives an icon's body (824 of 1024), centred on a clear square.
 pub fn app_icon_rgba(size: u32) -> Vec<u8> {
     let body = size * 824 / 1024;
-    let tile = draw(body, VIOLET, 1.0, false, false);
-    let inset = (size - body) / 2;
-    let mut image = vec![0u8; (size * size * 4) as usize];
-    for row in 0..body {
-        let from = (row * body * 4) as usize;
-        let to = (((row + inset) * size + inset) * 4) as usize;
-        let len = (body * 4) as usize;
-        image[to..to + len].copy_from_slice(&tile[from..from + len]);
+    centered(&draw(body, VIOLET, 1.0, false, false), body, size)
+}
+
+fn centered(mark: &[u8], mark_size: u32, canvas: u32) -> Vec<u8> {
+    let inset = (canvas - mark_size) / 2;
+    let mut image = vec![0u8; (canvas * canvas * 4) as usize];
+    for row in 0..mark_size {
+        let from = (row * mark_size * 4) as usize;
+        let to = (((row + inset) * canvas + inset) * 4) as usize;
+        let len = (mark_size * 4) as usize;
+        image[to..to + len].copy_from_slice(&mark[from..from + len]);
     }
     image
 }
