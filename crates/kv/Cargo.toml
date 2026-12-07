@@ -136,7 +136,7 @@ windows = { version = "0.62", features = [
     "Security_Cryptography",
     "Storage_Streams",
 ] }
-windows-future = "0.3"
+windows-future = "0.100"
 # The full window's HWND, to round its corners as 1.9 did. Already under
 # GPUI and gpui-kit; no new crate.
 raw-window-handle = "0.6"
