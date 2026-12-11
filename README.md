@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="macOS, Linux, Windows">
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio%20server-6e40c9" alt="MCP stdio server"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT or Apache-2.0"></a>
+  <a href="https://github.com/DFanso/key-vault-for-llm/discussions"><img src="https://img.shields.io/github/discussions/DFanso/key-vault-for-llm" alt="Discussions"></a>
 </p>
 
 <p align="center">
@@ -438,7 +439,8 @@ runs as you, on your machine.
 
 Read [docs/security.md](docs/security.md) for the full model and its limits.
 To report a vulnerability, use GitHub's private reporting (Security tab, then
-Report a vulnerability), not a public issue.
+Report a vulnerability), not a public issue; [SECURITY.md](SECURITY.md) says
+what to include and what happens next.
 
 ## FAQ
 
@@ -496,6 +498,19 @@ without use (`KV_IDLE_LOCK` changes that) and after every update.
 
 The screenshots are real captures of kv 1.9.5 on a demo vault, with made-up
 handles.
+
+## Contributing
+
+Bug reports, fixes and ideas are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)
+covers building kv, running the checks, how the code is laid out and what a
+pull request needs. Good places to start are issues labelled
+[good first issue](https://github.com/DFanso/key-vault-for-llm/labels/good%20first%20issue)
+and [help wanted](https://github.com/DFanso/key-vault-for-llm/labels/help%20wanted),
+and questions are welcome in
+[Discussions](https://github.com/DFanso/key-vault-for-llm/discussions).
+Security problems go through private reporting, as [SECURITY.md](SECURITY.md)
+describes. Everyone taking part follows the
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

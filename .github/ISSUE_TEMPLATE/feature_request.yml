@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest something kv could do, or do better.
+labels: ["needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For an open-ended idea or a question, [Discussions](https://github.com/DFanso/key-vault-for-llm/discussions) may suit better. If you'd like to build it yourself, say so below: the maintainer can point you at where it would go.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like
+      description: "How you picture it working: commands, what the agent sees, what you approve."
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Effect on secrets
+      description: kv's job is keeping secrets away from agents. Could this change what an agent can see or do with a handle? If you're not sure, say so.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds you use now, or other ways to solve it.
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you work on it?
+      options:
+        - I'd like to open a pull request
+        - I could help test it
+        - No
