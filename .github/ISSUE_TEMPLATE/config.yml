@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/DFanso/key-vault-for-llm/security/advisories/new
+    about: Report it privately, not in a public issue. See SECURITY.md.
+  - name: Questions and ideas
+    url: https://github.com/DFanso/key-vault-for-llm/discussions
+    about: Ask how to do something, or talk an idea through before opening an issue.
