@@ -31,6 +31,34 @@ fn every_state_has_an_image_of_the_same_size() {
 }
 
 #[test]
+fn the_macos_icon_leaves_margins_around_the_tile() {
+    let span = |image: &[u8]| {
+        let row = (SIZE as usize / 2) * SIZE as usize * 4;
+        let mut first = None;
+        let mut last = None;
+        for x in 0..SIZE as usize {
+            if image[row + x * 4 + 3] > 100 {
+                first = first.or(Some(x));
+                last = Some(x);
+            }
+        }
+        last.expect("the icon is blank") - first.unwrap() + 1
+    };
+    let covered = span(&rgba(IconState::Unlocked));
+    if cfg!(target_os = "macos") {
+        assert!(
+            (44..=50).contains(&covered),
+            "the tile covers {covered} of {SIZE} pixels across"
+        );
+    } else {
+        assert!(
+            covered > 28,
+            "the tile fills the canvas: {covered} of {SIZE}"
+        );
+    }
+}
+
+#[test]
 fn locked_is_dimmer_than_unlocked_and_waiting_adds_a_badge() {
     assert_eq!(rgba(IconState::Off), rgba(IconState::Locked));
     let locked = rgba(IconState::Locked);
