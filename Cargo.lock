@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "kv"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -4493,7 +4493,7 @@ dependencies = [
 
 [[package]]
 name = "kv-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aho-corasick",
  "argon2",
