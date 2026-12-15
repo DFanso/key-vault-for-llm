@@ -157,6 +157,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# kv.exe's icon on Windows (build.rs). Already in the tree: GPUI builds
+# its Windows manifest with it.
+embed-resource = "3.0"
+
 [dev-dependencies]
 rcgen = "0.14"
 redis = { version = "1.7", default-features = false, features = ["tokio-comp"] }
@@ -170,3 +175,5 @@ tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 zip = { version = "9.6", default-features = false, features = ["deflate-flate2"] }
+# tests/exe_icon.rs reads kv.exe's resources.
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
