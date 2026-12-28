@@ -10,8 +10,9 @@ use kv_core::proto::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, SimplexStream, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::io::simplex;
 
 use crate::frame::{read_frame, write_frame};
 use crate::ipc::{self, ClientStream};
@@ -59,13 +60,13 @@ pub enum RunEnd {
 }
 
 /// A program the daemon started for this client. Write its input to
-/// `stdin` (shutting it down closes the program's stdin), read its
-/// scrubbed output from `stdout` and `stderr`, and learn from `ended` how
-/// it ended. Dropping `guard` closes the connection, which makes the daemon
-/// end the program.
+/// `stdin` (shutting it down or dropping it closes the program's stdin),
+/// read its scrubbed output from `stdout` and `stderr`, and learn from
+/// `ended` how it ended. Dropping `guard` closes the connection, which makes
+/// the daemon end the program.
 pub struct RunStream {
-    pub stdin: WriteHalf<SimplexStream>,
-    pub stdout: ReadHalf<SimplexStream>,
+    pub stdin: simplex::Sender,
+    pub stdout: simplex::Receiver,
     pub stderr: mpsc::Receiver<Vec<u8>>,
     pub ended: oneshot::Receiver<RunEnd>,
     pub guard: RunGuard,
@@ -101,8 +102,12 @@ pub async fn run_stream(
         refusal => return Ok(Err(refusal)),
     }
     let (mut from_daemon, mut to_daemon) = tokio::io::split(stream);
-    let (mut input_reader, stdin) = tokio::io::simplex(MAX_RUN_CHUNK);
-    let (stdout, mut output_writer) = tokio::io::simplex(MAX_RUN_CHUNK);
+    // tokio-util's simplex, not tokio's: either half going away closes the
+    // pipe, so a client that drops `stdin` ends the program's input, and
+    // one that drops `stdout` doesn't leave the relay blocked on a full
+    // buffer.
+    let (stdin, mut input_reader) = simplex::new(MAX_RUN_CHUNK);
+    let (mut output_writer, stdout) = simplex::new(MAX_RUN_CHUNK);
     let (stderr_sender, stderr) = mpsc::channel(16);
     let (end_sender, ended) = oneshot::channel();
     let input = tokio::spawn(async move {
