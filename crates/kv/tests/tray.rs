@@ -122,6 +122,34 @@ fn the_window_icon_is_the_mark_in_colour() {
     );
 }
 
+/// kv.exe's icon on Windows (taskbar, Alt+Tab, Explorer, shortcuts) is
+/// `assets/kv.ico`, made from the mark. After a change to the drawing,
+/// write it again with
+/// `KV_WRITE_ICO=1 cargo test -p kv --test tray the_program_icon_is_the_mark`.
+#[test]
+fn the_program_icon_is_the_mark() {
+    use kv::tray::icon::windows_ico;
+    let ico = windows_ico();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/kv.ico");
+    if std::env::var_os("KV_WRITE_ICO").is_some() {
+        std::fs::write(&path, &ico).unwrap();
+    }
+    assert_eq!(&ico[..4], &[0, 0, 1, 0], "an icon file");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let sizes: Vec<u32> = (0..count)
+        .map(|i| match ico[6 + 16 * i] {
+            0 => 256,
+            side => u32::from(side),
+        })
+        .collect();
+    assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 256]);
+    let committed = std::fs::read(&path).unwrap();
+    assert!(
+        committed == ico,
+        "assets/kv.ico is not the mark as drawn now: write it again (see above)"
+    );
+}
+
 #[test]
 fn the_next_tray_waits_for_the_lock() {
     use kv::tray::lock_single_retry;

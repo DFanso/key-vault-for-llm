@@ -59,6 +59,91 @@ pub fn app_icon_rgba(size: u32) -> Vec<u8> {
     centered(&draw(body, VIOLET, 1.0, false, false), body, size)
 }
 
+/// The sizes in kv.exe's icon: what Windows asks for at 100% to 250%
+/// scaling (16 to 40 for small icons and the taskbar, 48 and 64 for
+/// Alt+Tab and Explorer) and 256 for Explorer's large views.
+const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
+
+/// The mark in colour, unlocked, as a Windows icon file: kv.exe's icon
+/// (`assets/kv.ico`, built in by `build.rs`). Each size is drawn at that
+/// size, not scaled, and kept as a 32-bit bitmap with its alpha.
+pub fn windows_ico() -> Vec<u8> {
+    const HEADER: u32 = 6;
+    const ENTRY: u32 = 16;
+    const BITMAP_HEADER: u32 = 40;
+    let images: Vec<(u32, Vec<u8>)> = ICO_SIZES
+        .iter()
+        .map(|&side| {
+            (
+                side,
+                ico_bitmap(side, &draw(side, VIOLET, 1.0, false, false)),
+            )
+        })
+        .collect();
+    let mut ico = Vec::new();
+    ico.extend(0u16.to_le_bytes());
+    ico.extend(1u16.to_le_bytes()); // an icon, not a cursor
+    ico.extend((images.len() as u16).to_le_bytes());
+    let mut offset = HEADER + ENTRY * images.len() as u32;
+    for (side, image) in &images {
+        // 256 is written as 0.
+        let byte = if *side >= 256 { 0 } else { *side as u8 };
+        ico.extend([byte, byte, 0, 0]);
+        ico.extend(1u16.to_le_bytes()); // planes
+        ico.extend(32u16.to_le_bytes()); // bits a pixel
+        ico.extend((image.len() as u32).to_le_bytes());
+        ico.extend(offset.to_le_bytes());
+        offset += image.len() as u32;
+    }
+    for (_, image) in &images {
+        ico.extend(image);
+    }
+    debug_assert!(images.iter().all(|(side, image)| {
+        image.len() as u32 == BITMAP_HEADER + side * side * 4 + side * mask_row(*side)
+    }));
+    ico
+}
+
+/// Bytes in one row of an icon's AND mask: a bit a pixel, in whole 32-bit
+/// words.
+fn mask_row(side: u32) -> u32 {
+    side.div_ceil(32) * 4
+}
+
+/// One size of the icon as Windows keeps it: a BITMAPINFOHEADER (twice the
+/// height, for the colour and the mask), the BGRA rows bottom up, then the
+/// AND mask, set where the pixel is clear.
+fn ico_bitmap(side: u32, rgba: &[u8]) -> Vec<u8> {
+    let mask_row = mask_row(side);
+    let colour_size = side * side * 4;
+    let mut image = Vec::new();
+    image.extend(40u32.to_le_bytes());
+    image.extend((side as i32).to_le_bytes());
+    image.extend((side as i32 * 2).to_le_bytes());
+    image.extend(1u16.to_le_bytes()); // planes
+    image.extend(32u16.to_le_bytes()); // bits a pixel
+    image.extend(0u32.to_le_bytes()); // uncompressed
+    image.extend((colour_size + side * mask_row).to_le_bytes());
+    image.extend([0u8; 16]); // resolution and palette: none
+    for row in (0..side).rev() {
+        for x in 0..side {
+            let at = ((row * side + x) * 4) as usize;
+            let [r, g, b, a] = [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]];
+            image.extend([b, g, r, a]);
+        }
+    }
+    for row in (0..side).rev() {
+        let mut bits = vec![0u8; mask_row as usize];
+        for x in 0..side {
+            if rgba[((row * side + x) * 4 + 3) as usize] == 0 {
+                bits[(x / 8) as usize] |= 0x80 >> (x % 8);
+            }
+        }
+        image.extend(bits);
+    }
+    image
+}
+
 fn centered(mark: &[u8], mark_size: u32, canvas: u32) -> Vec<u8> {
     let inset = (canvas - mark_size) / 2;
     let mut image = vec![0u8; (canvas * canvas * 4) as usize];

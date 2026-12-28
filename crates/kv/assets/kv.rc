@@ -1,0 +1,4 @@
+// kv.exe's icon on Windows: kv's mark (src/tray/icon.rs, windows_ico).
+// Id 1 is the icon Explorer and the taskbar show for kv.exe, and the one
+// GPUI gives kv's windows.
+1 ICON "kv.ico"
