@@ -47,6 +47,9 @@ tokio = { version = "1.53", features = ["io-std", "io-util", "macros", "net", "p
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 tokio-rustls = { version = "0.26", default-features = false }
+# client::run_stream's pipes (kv run, MCP servers). 0.7.20 fixes empty
+# vectored writes in simplex.
+tokio-util = { version = "0.7.20", default-features = false, features = ["io"] }
 url = "2.5"
 zeroize = "1.9"
 

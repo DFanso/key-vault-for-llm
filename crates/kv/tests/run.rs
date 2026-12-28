@@ -154,6 +154,30 @@ async fn output_is_scrubbed_and_each_reply_arrives_at_once() {
     assert!(audit_has(&daemon, "exited:3"));
 }
 
+/// Dropping `stdin` closes the program's input just as shutting it down
+/// does: a client that lets go of it (an MCP client going away) must not
+/// leave the program waiting for input forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_stdin_closes_the_programs_input() {
+    let daemon = live::Daemon::start().await;
+    add_server(&daemon, "echo", "echo", Mode::Auto).await;
+    let mut run = start(&daemon, "echo").await;
+    run.stdin.write_all(b"hello\n").await.unwrap();
+    read_until(&mut run.stdout, "got hello").await;
+    drop(run.stdin);
+    let end = tokio::time::timeout(Duration::from_secs(20), run.ended)
+        .await
+        .expect("the program still waits for input after stdin was dropped")
+        .unwrap();
+    assert_eq!(
+        end,
+        RunEnd::Exited {
+            code: Some(3),
+            signal: None
+        }
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_write_arrives_whole_and_scrubbed() {
     let daemon = live::Daemon::start().await;
