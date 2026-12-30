@@ -64,7 +64,7 @@ const RESERVED_HEADERS: [&str; 13] = [
 ];
 
 /// Headers many frameworks and gateways read as the real method, which would
-/// get around `allowed_methods`.
+/// get around `allowed_methods` or a session grant for another method.
 const METHOD_OVERRIDES: [&str; 3] = [
     "x-http-method-override",
     "x-http-method",
@@ -271,8 +271,10 @@ enum Scope {
         origin: String,
         named: bool,
     },
-    /// `exec`: the same command, program and arguments exactly.
-    Exec { argv: Vec<String> },
+    /// `exec`: the same command, program and arguments exactly, in the same
+    /// working directory: the same `make deploy` elsewhere runs another
+    /// Makefile.
+    Exec { argv: Vec<String>, cwd: PathBuf },
     /// `db_query`, `db_connect` and `run`, by tool: allowing queries does
     /// not allow a connection URL. A `run` handle starts one fixed command.
     Tool(&'static str),
@@ -296,7 +298,7 @@ impl Scope {
                 named: true,
             } => format!("{method} requests to {origin}"),
             Self::Http { method, .. } => format!("{method} requests to the handle's address"),
-            Self::Exec { .. } => "this exact command".into(),
+            Self::Exec { .. } => "this exact command in this directory".into(),
             Self::Tool("db_query") => "any query".into(),
             Self::Tool("db_connect") => "new connection URLs".into(),
             Self::Tool("run") => "starting it again".into(),
@@ -1120,9 +1122,13 @@ impl Daemon {
                     agent_error(AgentErrorCode::PolicyDenied, reason),
                 );
             }
+            // Many servers take a method-override header on a POST as the
+            // method it names, so such a request is never covered by a
+            // grant for its plain method.
             Decision::Ask => (
                 "approved",
-                !self.granted(session, &call.handle, &scope, now),
+                overrides_method(&call.headers)
+                    || !self.granted(session, &call.handle, &scope, now),
             ),
         };
         if ask && self.approvals.len() >= MAX_PENDING {
@@ -1231,6 +1237,7 @@ impl Daemon {
         }
         let scope = Scope::Exec {
             argv: call.argv.clone(),
+            cwd: call.cwd.clone(),
         };
         let mut env = Vec::new();
         let mut job_files: Vec<JobFile> = Vec::new();
@@ -2223,7 +2230,7 @@ impl Daemon {
                     .scope
                     .as_ref()
                     .filter(|_| p.session.is_some() && p.grantable)
-                    .map(Scope::describe),
+                    .map(|scope| printable(&scope.describe(), SHOWN_DETAIL)),
                 expires_in_secs: p.expires.saturating_duration_since(now).as_secs(),
             })
             .collect();
@@ -3329,6 +3336,14 @@ fn is_format(c: char) -> bool {
         '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+fn overrides_method(headers: &BTreeMap<String, String>) -> bool {
+    headers.keys().any(|name| {
+        METHOD_OVERRIDES
+            .iter()
+            .any(|o| name.eq_ignore_ascii_case(o))
+    })
 }
 
 fn check_method(method: &str) -> Result<(), String> {

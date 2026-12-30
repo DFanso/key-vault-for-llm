@@ -25,11 +25,18 @@ asked for:
   https://api.github.com`):
   - `http_request`: the same method to the same host, on any path. Allowing
     a `GET` never allows a `DELETE`, or a request to another host.
-  - `exec`: the same command, program and arguments exactly.
+  - `exec`: the same command, program and arguments exactly, in the same
+    working directory.
   - `db_query`: any query with the handle. `db_connect`: new connection
     URLs. `run`: starting the server again.
 
-  Anything else asks again.
+  Anything else asks again, and so does a request with a method-override
+  header such as `X-HTTP-Method-Override`. A method is not a read/write line
+  for every API: on an RPC-style API (Stripe, Slack, GraphQL) a `POST` grant
+  covers every write to that host, and a few APIs change things on `GET`. An
+  exact command doesn't fix what it runs either: an agent that can edit files
+  in that directory can change what `make deploy` does. When in doubt, allow
+  once.
 - `d` deny
 - `D` deny, and set the handles to `--mode deny`
 

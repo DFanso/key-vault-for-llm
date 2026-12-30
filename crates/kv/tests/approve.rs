@@ -535,7 +535,13 @@ fn a_session_grant_covers_the_same_method_and_host_only() {
     let mut delete = get("openrouter", "https://openrouter.ai/api/v1/keys/1");
     delete.method = "DELETE".into();
     f.wait(Some(&agent), AgentRequest::HttpRequest(delete), f.t0);
-    // So does a read from another host the handle allows.
+    // So does one that asks the server to take it as another method.
+    let mut overridden = get("openrouter", "https://openrouter.ai/api/v1/keys/1");
+    overridden
+        .headers
+        .insert("X-HTTP-Method-Override".into(), "DELETE".into());
+    f.wait(Some(&agent), AgentRequest::HttpRequest(overridden), f.t0);
+    // And a read from another host the handle allows.
     f.wait(
         Some(&agent),
         AgentRequest::HttpRequest(get("openrouter", "https://api.openrouter.ai/v1/models")),
@@ -560,7 +566,7 @@ fn an_exec_grant_covers_only_the_same_command() {
     let approval = f.overview(&token).approvals.remove(0);
     assert_eq!(
         approval.session_scope.as_deref(),
-        Some("this exact command")
+        Some("this exact command in this directory")
     );
     done(&f.decide(&token, waiting.id, Verdict::AllowSession));
 
@@ -569,6 +575,13 @@ fn an_exec_grant_covers_only_the_same_command() {
         .prepare_in(Some(&agent), exec(&["terraform", "plan"]), f.t0);
     assert_eq!(job_decision(again), "approved");
     f.wait(Some(&agent), exec(&["terraform", "apply"]), f.t0);
+    // The same command in another directory runs other files.
+    let elsewhere = f.dir.path().join("elsewhere");
+    f.wait(
+        Some(&agent),
+        AgentRequest::Exec(run(&["aws"], &["terraform", "plan"], elsewhere)),
+        f.t0,
+    );
     f.wait(Some(&agent), exec(&["terraform", "plan", "-destroy"]), f.t0);
 }
 
