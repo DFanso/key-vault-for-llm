@@ -20,7 +20,8 @@ What kv does:
     up to the first space, quote, backtick, `<`, `>`, control character or
     character beyond ASCII. If the secret itself holds any of those, none
     of them stop it. The replaced stretch never reaches further than that
-    kind of form could for a secret of that length.
+    kind of form could for a secret of that length, apart from finishing a
+    character it would otherwise end inside.
   - A whole secret is replaced the same way, text after it included, so a
     whole secret and a start of one with other text after it come back
     the same. A secret holding a quote, written into JSON, takes the rest

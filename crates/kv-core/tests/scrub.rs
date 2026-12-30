@@ -206,10 +206,10 @@ fn a_unicode_secret_cut_short_is_scrubbed_on_a_character_boundary() {
     // the cap, six times its 23 bytes (its JSON form shares the anchor).
     assert_eq!(scrub(&s, "pw: pässwörd-s… done"), "pw: [kv:pw]");
     assert_eq!(scrub(&s, "pässwörd-sècret done"), "[kv:pw]");
-    // A cap that falls inside a character backs up to its start: the
-    // cap lands on the second byte of an `é` at 137.
+    // A cap that falls inside a character goes on to its end: the cap
+    // lands on the second byte of an `é` at 137.
     let input = format!("pässwörd-sx{}", "é".repeat(80));
-    assert_eq!(scrub(&s, &input), format!("[kv:pw]{}", "é".repeat(18)));
+    assert_eq!(scrub(&s, &input), format!("[kv:pw]{}", "é".repeat(17)));
 }
 
 #[test]
@@ -742,30 +742,108 @@ fn a_whole_value_and_its_start_come_back_the_same() {
 }
 
 #[test]
-fn a_cap_backs_up_no_more_than_three_bytes_in_a_stream_or_not() {
+fn a_cap_goes_on_no_more_than_three_bytes_in_a_stream_or_not() {
     // A value with a space, so nothing but its cap ends its span. Its
-    // base64 form at offset 0 is 38 characters, so the cap falls on a
-    // stray continuation byte after an emoji: both ways back up three
-    // bytes and no further.
+    // base64 form at offset 0 is 38 characters, so that is its cap.
     let value = "abcdefghijkl mnopqrstuvwxyz01";
     assert_eq!(value.len(), 29);
     let s = Scrubber::new([("a", value)]);
-    let mut input = b"YWJjZGVmZ2hpamts".to_vec();
-    input.resize(34, b'Q');
-    input.extend_from_slice("😀".as_bytes());
-    input.push(0x80);
-    input.extend_from_slice(b"\x01tail");
-    let whole = s.scrub(&input);
-    assert!(whole.starts_with(b"[kv:a]"), "{whole:?}");
-    assert!(whole.ends_with(b"\x80\x01tail"), "{whole:?}");
+    let anchor = b"YWJjZGVmZ2hpamts";
+    // An emoji across the cap goes with the span; of four stray
+    // continuation bytes after it, three do.
+    let mut emoji = anchor.to_vec();
+    emoji.resize(36, b'Q');
+    emoji.extend_from_slice("😀".as_bytes());
+    emoji.extend_from_slice(b"\x01tail");
+    let mut stray = anchor.to_vec();
+    stray.resize(38, b'Q');
+    stray.extend_from_slice(&[0x80; 4]);
+    stray.extend_from_slice(b"\x01tail");
+    for (input, expected) in [
+        (emoji, &b"[kv:a]\x01tail"[..]),
+        (stray, &b"[kv:a]\x80\x01tail"[..]),
+    ] {
+        let whole = s.scrub(&input);
+        assert_eq!(whole, expected);
+        for cut in 0..=input.len() {
+            let mut stream = s.stream();
+            let mut out = stream.push(&input[..cut]);
+            let mut stream = s.resume(stream.into_pending());
+            out.extend(stream.push(&input[cut..]));
+            out.extend(stream.finish());
+            assert_eq!(out, whole, "cut at {cut}");
+        }
+    }
+}
+
+/// What can follow a form and break a character: stray continuation bytes,
+/// or the start of a character that does not finish.
+const BROKEN: [&[u8]; 6] = [
+    &[0x80],
+    &[0x80, 0xBF],
+    &[0x80, 0x80, 0x80],
+    &[0xE2],
+    &[0xE2, 0x82],
+    &[0xF0, 0x9F, 0x98],
+];
+
+/// Checks that `form` comes back as `[kv:h]` and nothing of it shows,
+/// one-shot and streamed at every cut.
+fn assert_form_hidden(s: &Scrubber, form: &[u8], after: &[u8]) {
+    let mut input = b"x=".to_vec();
+    input.extend_from_slice(form);
+    input.extend_from_slice(after);
+    let out = s.scrub(&input);
+    let rest = out
+        .strip_prefix(&b"x=[kv:h]"[..])
+        .unwrap_or_else(|| panic!("{input:?} gave {out:?}"));
+    assert!(after.ends_with(rest), "{input:?} gave {out:?}");
     for cut in 0..=input.len() {
         let mut stream = s.stream();
-        let mut out = stream.push(&input[..cut]);
+        let mut streamed = stream.push(&input[..cut]);
         let mut stream = s.resume(stream.into_pending());
-        out.extend(stream.push(&input[cut..]));
-        out.extend(stream.finish());
-        assert_eq!(out, whole, "cut at {cut}");
+        streamed.extend(stream.push(&input[cut..]));
+        streamed.extend(stream.finish());
+        assert_eq!(streamed, out, "{input:?} cut at {cut}");
     }
+}
+
+#[test]
+fn no_form_shows_a_byte_before_a_broken_character() {
+    // Hex and base64 forms end at their cap, and so does a raw form whose
+    // first quarter holds a quote; a value ending in an emoji ends inside
+    // a character.
+    for secret in [
+        "abcd efgh ijkl mnop qrsT",
+        "ab\"defghijkl mnopqrstuvwxyZ",
+        "abcd efgh ijkl mnop 😀",
+        KEY,
+        "short-pw",
+    ] {
+        let s = Scrubber::new([("h", secret)]);
+        for (form, _) in anchored_forms(secret) {
+            for broken in BROKEN {
+                for tail in [&b""[..], b" tail", b"\x01"] {
+                    let mut after = broken.to_vec();
+                    after.extend_from_slice(tail);
+                    assert_form_hidden(&s, form.as_bytes(), &after);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_value_over_twelve_bytes_has_an_anchor_even_if_a_character_crosses_byte_twelve() {
+    // 14 bytes, the euro sign across byte 12: its anchor is all of it, and
+    // the text after it goes as it would after any anchor. It holds
+    // non-ASCII, so nothing but the cap stops it.
+    let s = Scrubber::new([("v", "abcdefghijk€")]);
+    assert_eq!(scrub(&s, "x=abcdefghijk€ and more"), "x=[kv:v]");
+    // 12 bytes: matched whole and replaced exactly.
+    let s = Scrubber::new([("v", "abcdefghijé")]);
+    assert_eq!("abcdefghijé".len(), 12);
+    assert_eq!(scrub(&s, "x=abcdefghijé and more"), "x=[kv:v] and more");
 }
 
 #[test]
@@ -1340,6 +1418,22 @@ proptest! {
         let out = stream_scrub(&s, input.as_bytes(), &cuts)?;
         assert_none_survive(&out, std::slice::from_ref(&secret))?;
         prop_assert!(out.contains("[kv:h]"), "nothing replaced in {:?}", out);
+    }
+
+    #[test]
+    fn no_form_followed_by_a_broken_character_shows_any_of_it(
+        secret in prop_oneof![unicode_secret(), "[a-zA-Z0-9 _./+=-]{8,40}"],
+        how in any::<prop::sample::Index>(),
+        broken in prop::sample::select(BROKEN.to_vec()),
+        tail in prop::collection::vec(any::<u8>(), 0..4),
+    ) {
+        prop_assume!(scrub::cost(&secret) <= MAX_TOTAL_COST);
+        let s = Scrubber::new([("h", secret.as_str())]);
+        let forms = anchored_forms(&secret);
+        let (form, _) = &forms[how.index(forms.len())];
+        let mut after = broken.to_vec();
+        after.extend_from_slice(&tail);
+        assert_form_hidden(&s, form.as_bytes(), &after);
     }
 
     #[test]

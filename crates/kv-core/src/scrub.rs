@@ -323,14 +323,18 @@ pub fn cost(value: &str) -> usize {
 }
 
 /// How many bytes of `value` an anchor spells: a quarter of it, at least
-/// [`MIN_FRAGMENT_LEN`], to the end of a character. `None` when that is
-/// the whole value, which is then matched only whole.
+/// [`MIN_FRAGMENT_LEN`], to the end of a character, which can make it all
+/// of the value. `None` for a value of [`MIN_FRAGMENT_LEN`] bytes or less,
+/// which is matched only whole.
 fn anchor_len(value: &str) -> Option<usize> {
+    if value.len() <= MIN_FRAGMENT_LEN {
+        return None;
+    }
     let mut len = MIN_FRAGMENT_LEN.max(value.len().div_ceil(4));
-    while len < value.len() && !value.is_char_boundary(len) {
+    while !value.is_char_boundary(len) {
         len += 1;
     }
-    (len < value.len()).then_some(len)
+    Some(len)
 }
 
 impl Patterns {
@@ -425,23 +429,27 @@ fn settle(
     let stop = stops.first(set, index, from);
     let end = if stop < input.len() && stop <= limit {
         stop
-    } else if limit < input.len() {
+    } else if limit <= input.len() {
         // The cap: never inside a character. A character is at most four
-        // bytes, so back up at most three, also over bytes that are not
-        // UTF-8, which a stream could not look further back for. The floor
-        // depends on the cap alone, so a stream that has moved on finds the
-        // same end; the span still covers its anchor (`covered`).
-        let floor = limit.saturating_sub(3);
+        // bytes, so go on at most three, also over bytes that are not
+        // UTF-8. Going on rather than back keeps the whole form covered,
+        // where a form ends at its cap, and depends only on the bytes
+        // after the cap, which a stream still has.
+        let ceiling = limit + 3;
         let mut end = limit;
-        while end > floor && is_continuation(input[end]) {
-            end -= 1;
+        while end < input.len() && end < ceiling && is_continuation(input[end]) {
+            end += 1;
+        }
+        if end == input.len() && end < ceiling && !eof {
+            // The bytes still to come may go on with the character.
+            span.runs.push(Run { stops: *set, limit });
+            return;
         }
         end
     } else if eof {
         input.len()
     } else {
-        // The cap may fall in bytes still to come, or inside a character
-        // they finish.
+        // The cap falls in bytes still to come.
         span.runs.push(Run { stops: *set, limit });
         return;
     };
@@ -627,7 +635,8 @@ impl Scrubber {
             let keep = if span.runs.is_empty() {
                 hold
             } else {
-                // An undecided cap backs up at most three bytes.
+                // An undecided cap lies in the last two bytes or beyond,
+                // and only bytes from it on decide where it ends.
                 hold.min(span.start.max(len.saturating_sub(3)))
             };
             let open = Open {
