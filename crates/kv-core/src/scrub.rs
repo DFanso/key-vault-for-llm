@@ -3,7 +3,7 @@
 //! Each form of a value has an anchor: the start of the form that spells
 //! its first quarter, and at least [`MIN_FRAGMENT_LEN`] bytes of it. Where
 //! an anchor appears, it is replaced together with the token text after it
-//! (up to a space, a quote, a control character or the like, and never
+//! (up to a space, a quote, a line break, a `&` or the like, and never
 //! further than a form of that kind could reach for a value that long). A
 //! whole value is caught that way, and so is a traceback or a log line
 //! that shows only the first part of one. A value too short to have an
@@ -11,8 +11,9 @@
 //! joined.
 //!
 //! What is replaced depends on the text and the anchors, and otherwise
-//! only on each value's length and on one bit: whether it holds a stop
-//! byte (`STOPS`). It never depends on whether the bytes after an anchor go
+//! only on each value's length and on five bits: which groups of stop
+//! bytes it holds, and whether it holds a backslash (`stops_of`). It never
+//! depends on whether the bytes after an anchor go
 //! on like the value, nor on whether they finish it. Otherwise the output
 //! would tell an agent whether a guess at the rest of a value is right,
 //! and it could read a value whose start is public (a URL, a JWT header)
@@ -43,24 +44,63 @@ pub const MIN_SECRET_LEN: usize = 8;
 /// than this is caught only whole.
 pub const MIN_FRAGMENT_LEN: usize = 12;
 
-/// Bytes that end the token text after an anchor: ASCII whitespace and
-/// control characters, quotes, backticks, angle brackets, and any
-/// character beyond ASCII (an ellipsis, say). A value that holds any of
-/// them has no stops at all: its spans end at their cap, so a passphrase or a private key cut short is replaced across
-/// its spaces and line breaks. That is one bit about the value, not which
-/// of these bytes it holds. Either way a span ends where a character
-/// starts.
-const STOPS: [u64; 4] = {
-    let mut set = [0u64; 4];
-    let mut byte = 0;
-    while byte < 256 {
-        let b = byte as u8;
-        if b < 0x20 || b >= 0x7F || matches!(b, b' ' | b'"' | b'\'' | b'`' | b'<' | b'>') {
-            set[byte / 64] |= 1 << (byte % 64);
-        }
-        byte += 1;
+/// The groups of bytes that end the token text after an anchor. A value
+/// that holds a byte of a group loses that group: its spans go on over
+/// those bytes, so a passphrase or a private key cut short is replaced
+/// across its spaces and line breaks. The other groups still end them, so
+/// a password with a space still stops at the quote that closes it in
+/// JSON. That is a bit per group about the value, not which of the bytes
+/// it holds. Either way a span ends where a character starts.
+const QUOTE: usize = 1;
+/// CR and LF.
+const LINE: usize = 2;
+/// Every other stop: a space, `'`, a backtick, `<`, `>`, any other ASCII
+/// control character, and any character beyond ASCII (an ellipsis, say).
+const OTHER: usize = 4;
+/// `&`, `;` and `,`, which part query strings and connection strings.
+const LIST: usize = 8;
+/// Not a group: the value holds a backslash. A value that holds none also
+/// stops just before a backslash that comes right before one of its stop
+/// bytes, so a token in JSON written inside JSON (`\"token\":\"T\"`)
+/// leaves the escape of the closing quote alone.
+const BACKSLASH: usize = 16;
+
+/// The group of stops `byte` is in, or 0.
+const fn stop_group(byte: u8) -> usize {
+    match byte {
+        b'"' => QUOTE,
+        b'\n' | b'\r' => LINE,
+        b'&' | b';' | b',' => LIST,
+        b' ' | b'\'' | b'`' | b'<' | b'>' => OTHER,
+        _ if byte < 0x20 || byte >= 0x7F => OTHER,
+        _ => 0,
     }
-    set
+}
+
+/// The groups a value loses as stops, and whether it holds a backslash:
+/// an index into `Stops::known`, whose low four bits index `STOP_SETS`.
+fn stops_of(value: &[u8]) -> usize {
+    value.iter().fold(0, |kind, &b| {
+        kind | stop_group(b) | if b == b'\\' { BACKSLASH } else { 0 }
+    })
+}
+
+/// For each set of groups a value can lose, the stop bytes left.
+const STOP_SETS: [ByteSet; 16] = {
+    let mut sets = [[0u64; 4]; 16];
+    let mut lost = 0;
+    while lost < 16 {
+        let mut byte = 0;
+        while byte < 256 {
+            let group = stop_group(byte as u8);
+            if group != 0 && group & lost == 0 {
+                sets[lost][byte / 64] |= 1 << (byte % 64);
+            }
+            byte += 1;
+        }
+        lost += 1;
+    }
+    sets
 };
 
 /// A set of bytes, one bit each.
@@ -142,18 +182,17 @@ struct AnchorEnd {
     /// The index into `labels` of what replaces it: the first value's, when
     /// forms of several values start alike.
     label: usize,
-    /// The index into `STOP_SETS` of the bytes that end its span: `STOPS`,
-    /// or none when a value with this anchor holds one of them.
+    /// What ends its span (`stops_of`): every value with this anchor
+    /// loses the groups it holds.
     stops: usize,
 }
-
-const STOP_SETS: [ByteSet; 2] = [STOPS, [0; 4]];
 
 /// A span that has started but not ended: the input ran out before it
 /// met a stop byte or its cap.
 #[derive(Clone, Debug)]
 struct Run {
-    stops: ByteSet,
+    /// What ends it (`stops_of`).
+    stops: usize,
     /// Where its cap falls.
     limit: usize,
 }
@@ -216,33 +255,40 @@ fn insert(spans: &mut Vec<Span>, mut span: Span) {
 /// usually holds for the next one, and the scan stays linear.
 struct Stops<'a> {
     input: &'a [u8],
-    /// Per stop set: the first stop at or after `.0` is at `.1`.
-    known: [(usize, usize); 2],
+    /// Per kind of stops (`stops_of`): the first stop at or after `.0` is
+    /// at `.1`.
+    known: [(usize, usize); 32],
 }
 
 impl<'a> Stops<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
             input,
-            known: [(usize::MAX, 0); 2],
+            known: [(usize::MAX, 0); 32],
         }
     }
 
-    /// The first stop at or after `from` (`input.len()` when none is).
-    fn first(&mut self, set: &ByteSet, index: Option<usize>, from: usize) -> usize {
-        if let Some((known_from, at)) = index.map(|i| self.known[i])
-            && known_from <= from
-            && from <= at
-        {
+    /// The first stop of `kind` (`stops_of`) at or after `from`
+    /// (`input.len()` when none is). A backslash at the end of the input
+    /// is not one yet: what follows it decides.
+    fn first(&mut self, kind: usize, from: usize) -> usize {
+        let (known_from, at) = self.known[kind];
+        if known_from <= from && from <= at {
             return at;
         }
+        let input = self.input;
+        let set = &STOP_SETS[kind & 15];
+        let backslash = kind & BACKSLASH == 0;
         let mut at = from;
-        while at < self.input.len() && !has(set, self.input[at]) {
+        while at < input.len()
+            && !has(set, input[at])
+            && !(backslash
+                && input[at] == b'\\'
+                && input.get(at + 1).is_some_and(|&next| has(set, next)))
+        {
             at += 1;
         }
-        if let Some(i) = index {
-            self.known[i] = (from, at);
-        }
+        self.known[kind] = (from, at);
         at
     }
 }
@@ -416,17 +462,11 @@ fn entry<'e>(
 
 /// Ends a span from `from`, or records it in `span.runs` when the input
 /// runs out first and more could follow.
-fn settle(
-    stops: &mut Stops,
-    span: &mut Span,
-    set: &ByteSet,
-    index: Option<usize>,
-    from: usize,
-    limit: usize,
-    eof: bool,
-) {
+fn settle(stops: &mut Stops, span: &mut Span, kind: usize, from: usize, limit: usize, eof: bool) {
     let input = stops.input;
-    let stop = stops.first(set, index, from);
+    // A backslash at the end that a byte still to come could make a stop
+    // is at the cap or past it, so it never moves an end the cap decides.
+    let stop = stops.first(kind, from);
     let end = if stop < input.len() && stop <= limit {
         stop
     } else if limit <= input.len() {
@@ -442,7 +482,7 @@ fn settle(
         }
         if end == input.len() && end < ceiling && !eof {
             // The bytes still to come may go on with the character.
-            span.runs.push(Run { stops: *set, limit });
+            span.runs.push(Run { stops: kind, limit });
             return;
         }
         end
@@ -450,7 +490,7 @@ fn settle(
         input.len()
     } else {
         // The cap falls in bytes still to come.
-        span.runs.push(Run { stops: *set, limit });
+        span.runs.push(Run { stops: kind, limit });
         return;
     };
     span.covered = span.covered.max(end);
@@ -481,8 +521,10 @@ impl Scrubber {
             }
             // A value with an anchor is not looked for whole: each of its
             // forms starts with its anchor, and that span covers the form
-            // (the form holds no stop byte unless the value has no stops,
-            // and the cap is at least the form's length). So a whole value
+            // (any stop byte in a form is one of the value's own, so its
+            // group is lost, a backslash in a form never comes before a stop
+            // byte the value lacks, and the cap is at least the form's
+            // length). So a whole value
             // and a start of one followed by the same text come back the
             // same, and the output can't be used to test the rest of it.
             for form in anchored {
@@ -494,9 +536,7 @@ impl Scrubber {
                 });
                 anchor.cap = anchor.cap.max(form.cap);
                 anchor.label = anchor.label.min(label);
-                if form.unstoppable {
-                    anchor.stops = 1;
-                }
+                anchor.stops |= form.stops;
             }
         }
         let mut patterns = vec![Vec::new(); ends.len()];
@@ -564,8 +604,7 @@ impl Scrubber {
                 settle(
                     &mut stops,
                     &mut span,
-                    &run.stops,
-                    None,
+                    run.stops,
                     open.from.min(len),
                     run.limit,
                     eof,
@@ -597,8 +636,7 @@ impl Scrubber {
                     settle(
                         &mut stops,
                         &mut span,
-                        &STOP_SETS[anchor.stops],
-                        Some(anchor.stops),
+                        anchor.stops,
                         m.end(),
                         m.start() + anchor.cap,
                         eof,
@@ -649,7 +687,9 @@ impl Scrubber {
                         limit: run.limit - keep,
                     })
                     .collect(),
-                from: len - keep,
+                // A backslash at the end may yet be a stop, once the byte
+                // after it comes.
+                from: len - keep - usize::from(input.last() == Some(&b'\\')),
             };
             return (out, keep, Some(open));
         }
@@ -767,21 +807,20 @@ struct Anchored {
     /// How far a span from it may reach: the most a form of its kind could
     /// take for a value of this length.
     cap: usize,
-    /// The value holds a stop byte, so nothing but the cap ends a span
-    /// (`STOPS`).
-    unstoppable: bool,
+    /// What ends a span (`stops_of`).
+    stops: usize,
 }
 
 /// The forms of `value` the scrubber looks for by their anchors. None
-/// when the value is too short to have one. Everything but the anchors depends only on
-/// the value's length and on one bit, whether it holds a stop byte, so a
+/// when the value is too short to have one. Everything but the anchors
+/// depends only on the value's length and on five bits (`stops_of`), so a
 /// span tells nothing more about the rest of the value.
 fn anchored_variants(value: &str) -> Vec<Anchored> {
     let Some(len) = anchor_len(value) else {
         return Vec::new();
     };
     let raw = value.as_bytes();
-    let unstoppable = raw.iter().any(|&b| has(&STOPS, b));
+    let stops = stops_of(raw);
     let mut out: Vec<Anchored> = text_variants(value)
         .into_iter()
         .zip(text_variants(&value[..len]))
@@ -790,7 +829,7 @@ fn anchored_variants(value: &str) -> Vec<Anchored> {
             Anchored {
                 anchor: start,
                 cap: per_byte * raw.len(),
-                unstoppable,
+                stops,
             }
         })
         .collect();
@@ -805,7 +844,7 @@ fn anchored_variants(value: &str) -> Vec<Anchored> {
                 out.push(Anchored {
                     anchor: form[..anchor].to_vec(),
                     cap: form.len(),
-                    unstoppable,
+                    stops,
                 });
             }
         }
