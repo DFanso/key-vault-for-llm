@@ -303,6 +303,75 @@ fn resuming_on_a_scrubber_without_secrets_keeps_the_held_bytes() {
 }
 
 #[test]
+fn resuming_does_not_replace_a_label_again() {
+    // The second pass holds back "[kv:long]", which could start the third
+    // value; on resume it must not go through the first pass again and
+    // become the second value's label.
+    let s = Scrubber::new([
+        ("long", "top-secret-value"),
+        ("b", "[kv:long]"),
+        ("c", "[kv:long]abcdefghijk"),
+    ]);
+    let mut stream = s.stream();
+    let mut out = stream.push(b"top-secret-value");
+    let mut stream = s.resume(stream.into_pending());
+    out.extend(stream.push(b"!"));
+    out.extend(stream.finish());
+    assert_eq!(out, s.scrub(b"top-secret-value!"));
+    assert_eq!(String::from_utf8(out).unwrap(), "[kv:long]!");
+}
+
+#[test]
+fn a_short_value_held_back_is_caught_by_the_newer_scrubber() {
+    // Nine characters is too short for the second pass, so what the old
+    // scrubber held back has to go through the new one's first pass.
+    const LONG: &str = "abcd-1234-efgh-5678";
+    let old = Scrubber::new([("long", LONG)]);
+    let new = Scrubber::new([("long", LONG), ("pin", "abcd-1234")]);
+    let mut stream = old.stream();
+    let mut out = stream.push(b"x abcd-12");
+    assert_eq!(out, b"x ");
+    let mut stream = new.resume(stream.into_pending());
+    out.extend(stream.push(b"34 done"));
+    out.extend(stream.finish());
+    assert_eq!(String::from_utf8(out).unwrap(), "x [kv:pin] done");
+}
+
+#[test]
+fn a_label_is_not_taken_for_the_start_of_another_value() {
+    let s = Scrubber::new([
+        ("openrouter", KEY),
+        ("other", "[kv:openrouter]abcdefgh"),
+        ("third", "start-of-it-abcd[kv:openrouter]tail"),
+    ]);
+    let cases = [
+        (KEY.to_string(), "[kv:openrouter]"),
+        (format!("x {KEY}..."), "x [kv:openrouter]..."),
+        // What is left of a value stops where a label starts.
+        (
+            format!("start-of-it-abcd{KEY}"),
+            "[kv:third][kv:openrouter]",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(scrub(&s, &input), expected, "{input:?}");
+        let bytes = input.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut stream = s.stream();
+            let mut out = stream.push(&bytes[..cut]);
+            let mut stream = s.resume(stream.into_pending());
+            out.extend(stream.push(&bytes[cut..]));
+            out.extend(stream.finish());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected,
+                "{input:?} cut at {cut}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_long_value_of_one_letter_builds_quickly() {
     // It took seconds while the matcher was a DFA, under the daemon's lock.
     let value = "a".repeat(4096);
@@ -441,6 +510,47 @@ proptest! {
         streamed.extend(stream.finish());
         prop_assert_eq!(&streamed, &s.scrub(input.as_bytes()));
         prop_assert!(String::from_utf8(streamed).is_ok());
+    }
+
+    #[test]
+    fn stream_resumed_at_every_chunk_equals_one_shot_output(
+        secret in "[a-zA-Z0-9_-]{8,30}",
+        tail in "[a-zA-Z0-9_-]{0,20}",
+        pieces in prop::collection::vec(
+            (
+                any::<bool>(),
+                0u8..10,
+                prop::collection::vec(any::<u8>(), 0..3),
+                "[ ,;\n]{0,20}",
+                any::<prop::sample::Index>(),
+                prop::sample::select(vec!["…", "\"", " ", "x", ""]),
+            ),
+            0..6,
+        ),
+        cuts in prop::collection::vec(any::<usize>(), 0..8),
+    ) {
+        // The second value starts with the first one's label, so the
+        // second pass meets labels that look like its starts. The broker
+        // resumes the stream on every read.
+        let other = format!("[kv:h]{tail}");
+        let s = Scrubber::new([("h", secret.as_str()), ("o", other.as_str())]);
+        let mut input = String::new();
+        for (first, how, prefix, noise, keep, after) in &pieces {
+            input.push_str(noise);
+            let form = encode(if *first { &secret } else { &other }, *how, prefix);
+            let chars: Vec<char> = form.chars().collect();
+            let kept: String = chars[..keep.index(chars.len()) + 1].iter().collect();
+            input.push_str(&kept);
+            input.push_str(after);
+        }
+        let mut stream = s.stream();
+        let mut streamed = Vec::new();
+        for chunk in chunked(input.as_bytes(), &cuts) {
+            streamed.extend(stream.push(chunk));
+            stream = s.resume(stream.into_pending());
+        }
+        streamed.extend(stream.finish());
+        prop_assert_eq!(streamed, s.scrub(input.as_bytes()));
     }
 
     #[test]

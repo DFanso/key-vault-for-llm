@@ -10,6 +10,7 @@
 //! on its own, or a piece from its middle, still gets through.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, Input, MatchKind};
 use base64::Engine;
@@ -262,15 +263,25 @@ impl Fragments {
         }
     }
 
-    /// Decides the anchor match `anchor` at `start` in `input`. With `eof`,
-    /// nothing comes after `input`.
-    fn decide(&self, input: &[u8], start: usize, anchor: usize, eof: bool) -> Fragment {
+    /// Decides the anchor match `anchor` at `start` in `input`. A value's
+    /// start does not run on past `limit`, where a label the first pass put
+    /// in begins (`input.len()` when none follows); labels start with `[`,
+    /// so the text stops looking like a token there. With `eof`, nothing
+    /// comes after `input`.
+    fn decide(
+        &self,
+        input: &[u8],
+        start: usize,
+        limit: usize,
+        anchor: usize,
+        eof: bool,
+    ) -> Fragment {
         let mut best: Option<(usize, usize)> = None;
         for &index in &self.forms[anchor] {
             let (form, label) = &self.variants[index];
             let mut len = 0;
             while len < form.len()
-                && start + len < input.len()
+                && start + len < limit
                 && input[start + len].eq_ignore_ascii_case(&form[len])
             {
                 len += 1;
@@ -307,15 +318,24 @@ impl Fragments {
     }
 
     /// Replaces what is left of values cut short in `input`, deciding only
-    /// what can be decided: up to `cut`, and with `eof` everything. Returns
-    /// the output and how many bytes of `input` it accounts for.
-    fn scan(&self, input: &[u8], cut: usize, eof: bool) -> (Vec<u8>, usize) {
+    /// what can be decided: up to `cut`, and with `eof` everything. `labels`
+    /// are where the first pass put labels in `input`, in order; they are
+    /// left as they are. Returns the output and how many bytes of `input` it
+    /// accounts for.
+    fn scan(
+        &self,
+        input: &[u8],
+        labels: &[Range<usize>],
+        cut: usize,
+        eof: bool,
+    ) -> (Vec<u8>, usize) {
         let Some(ac) = &self.anchors.matcher else {
             return (input[..cut].to_vec(), cut);
         };
         let mut out = Vec::new();
         let mut last = 0;
         let mut from = 0;
+        let mut next_label = 0;
         while from < input.len() {
             let Some(m) = ac.find(Input::new(input).span(from..input.len())) else {
                 break;
@@ -323,7 +343,20 @@ impl Fragments {
             if m.start() >= cut {
                 break;
             }
-            match self.decide(input, m.start(), m.pattern().as_usize(), eof) {
+            while labels.get(next_label).is_some_and(|l| l.end <= m.start()) {
+                next_label += 1;
+            }
+            let limit = match labels.get(next_label) {
+                // A label is not a start of a value, even when a value
+                // starts like one.
+                Some(label) if label.start <= m.start() => {
+                    from = label.end;
+                    continue;
+                }
+                Some(label) => label.start,
+                None => input.len(),
+            };
+            match self.decide(input, m.start(), limit, m.pattern().as_usize(), eof) {
                 Fragment::Cut { end, label } => {
                     out.extend_from_slice(&input[last..m.start()]);
                     out.extend_from_slice(&self.labels[label]);
@@ -342,10 +375,6 @@ impl Fragments {
         let emit_to = cut.max(last);
         out.extend_from_slice(&input[last..emit_to]);
         (out, emit_to)
-    }
-
-    fn scrub(&self, input: &[u8]) -> Vec<u8> {
-        self.scan(input, input.len(), true).0
     }
 }
 
@@ -409,12 +438,40 @@ impl Scrubber {
     }
 
     pub fn scrub(&self, input: &[u8]) -> Vec<u8> {
-        match &self.whole.matcher {
-            Some(ac) => self
-                .fragments
-                .scrub(&ac.replace_all_bytes(input, &self.replacements)),
-            None => input.to_vec(),
+        let Some(ac) = &self.whole.matcher else {
+            return input.to_vec();
+        };
+        let mut whole = Vec::new();
+        let mut labels = Vec::new();
+        self.replace_whole(ac, input, input.len(), &mut whole, &mut labels);
+        self.fragments.scan(&whole, &labels, whole.len(), true).0
+    }
+
+    /// The first pass over `input`, for the matches that start before
+    /// `cut`. Appends the output to `out` and where it put labels, in
+    /// `out`, to `labels`. Returns how many bytes of `input` it used.
+    fn replace_whole(
+        &self,
+        ac: &AhoCorasick,
+        input: &[u8],
+        cut: usize,
+        out: &mut Vec<u8>,
+        labels: &mut Vec<Range<usize>>,
+    ) -> usize {
+        let mut last = 0;
+        for m in ac.find_iter(input) {
+            if m.start() >= cut {
+                break;
+            }
+            out.extend_from_slice(&input[last..m.start()]);
+            let label = &self.replacements[m.pattern().as_usize()];
+            labels.push(out.len()..out.len() + label.len());
+            out.extend_from_slice(label);
+            last = m.end();
         }
+        let used = cut.max(last);
+        out.extend_from_slice(&input[last..used]);
+        used
     }
 
     /// Bytes of memory the scrubber's automatons take.
@@ -423,19 +480,31 @@ impl Scrubber {
     }
 
     pub fn stream(&self) -> StreamScrubber<'_> {
-        self.resume(Vec::new())
+        self.resume(Pending::default())
     }
 
-    /// A stream that starts with `pending`, the bytes another stream held
-    /// back (`StreamScrubber::into_pending`), so a long-running stream can
-    /// move to a scrubber with newer secrets without losing them.
-    pub fn resume(&self, pending: Vec<u8>) -> StreamScrubber<'_> {
+    /// A stream that starts with what another stream held back
+    /// (`StreamScrubber::into_pending`), so a long-running stream can move
+    /// to a scrubber with newer secrets without losing them.
+    pub fn resume(&self, pending: Pending) -> StreamScrubber<'_> {
         StreamScrubber {
             scrubber: self,
             pending,
-            fragment_pending: Vec::new(),
         }
     }
+}
+
+/// What a stream has held back and not yet emitted.
+#[derive(Debug, Default)]
+pub struct Pending {
+    /// Not yet through the first pass.
+    raw: Vec<u8>,
+    /// Through the first pass, held back by the second. It is not put
+    /// through the first pass again, so a label in it is never replaced.
+    scrubbed: Vec<u8>,
+    /// Where the first pass put labels in `scrubbed`, in order. The start
+    /// of one may already have gone out.
+    labels: Vec<Range<usize>>,
 }
 
 /// Scrubs output that arrives in chunks. Holds back only a tail that could
@@ -445,66 +514,67 @@ impl Scrubber {
 /// input.
 pub struct StreamScrubber<'s> {
     scrubber: &'s Scrubber,
-    /// Held back by the first pass, not yet scrubbed.
-    pending: Vec<u8>,
-    /// Through the first pass, held back by the second.
-    fragment_pending: Vec<u8>,
+    pending: Pending,
 }
 
 impl StreamScrubber<'_> {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let Some(ac) = &self.scrubber.whole.matcher else {
-            let mut out = std::mem::take(&mut self.fragment_pending);
-            out.append(&mut self.pending);
+        let scrubber = self.scrubber;
+        let held = &mut self.pending;
+        let Some(ac) = &scrubber.whole.matcher else {
+            let mut out = std::mem::take(&mut held.scrubbed);
+            held.labels.clear();
+            out.append(&mut held.raw);
             out.extend_from_slice(chunk);
             return out;
         };
-        self.pending.extend_from_slice(chunk);
-        // A match starting before `cut` lies entirely inside `pending` and
+        held.raw.extend_from_slice(chunk);
+        // A match starting before `cut` lies entirely inside `raw` and
         // cannot grow into a longer one: that would make the bytes from its
         // start a proper prefix of a pattern, and so part of the held tail.
-        let cut = self.scrubber.whole.held_from(&self.pending);
-        let mut whole = Vec::new();
-        let mut last = 0;
-        for m in ac.find_iter(&self.pending) {
-            if m.start() >= cut {
-                break;
-            }
-            whole.extend_from_slice(&self.pending[last..m.start()]);
-            whole.extend_from_slice(&self.scrubber.replacements[m.pattern().as_usize()]);
-            last = m.end();
-        }
-        let emit_to = cut.max(last);
-        whole.extend_from_slice(&self.pending[last..emit_to]);
-        self.pending.drain(..emit_to);
-        self.push_fragments(&whole)
-    }
+        let cut = scrubber.whole.held_from(&held.raw);
+        let used = scrubber.replace_whole(ac, &held.raw, cut, &mut held.scrubbed, &mut held.labels);
+        held.raw.drain(..used);
 
-    /// Feeds the first pass's output to the second.
-    fn push_fragments(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let fragments = &self.scrubber.fragments;
-        self.fragment_pending.extend_from_slice(chunk);
-        let cut = fragments.anchors.held_from(&self.fragment_pending);
-        let (out, used) = fragments.scan(&self.fragment_pending, cut, false);
-        self.fragment_pending.drain(..used);
+        let fragments = &scrubber.fragments;
+        let cut = fragments.anchors.held_from(&held.scrubbed);
+        let (out, used) = fragments.scan(&held.scrubbed, &held.labels, cut, false);
+        held.scrubbed.drain(..used);
+        held.labels.retain_mut(|label| {
+            if label.end <= used {
+                return false;
+            }
+            label.start = label.start.saturating_sub(used);
+            label.end -= used;
+            true
+        });
         out
     }
 
-    pub fn finish(mut self) -> Vec<u8> {
-        let whole = match &self.scrubber.whole.matcher {
-            Some(ac) => ac.replace_all_bytes(&self.pending, &self.scrubber.replacements),
-            None => std::mem::take(&mut self.pending),
+    pub fn finish(self) -> Vec<u8> {
+        let scrubber = self.scrubber;
+        let mut held = self.pending;
+        let Some(ac) = &scrubber.whole.matcher else {
+            held.scrubbed.append(&mut held.raw);
+            return held.scrubbed;
         };
-        self.fragment_pending.extend_from_slice(&whole);
-        self.scrubber.fragments.scrub(&self.fragment_pending)
+        scrubber.replace_whole(
+            ac,
+            &held.raw,
+            held.raw.len(),
+            &mut held.scrubbed,
+            &mut held.labels,
+        );
+        let end = held.scrubbed.len();
+        scrubber
+            .fragments
+            .scan(&held.scrubbed, &held.labels, end, true)
+            .0
     }
 
-    /// The bytes held back so far, not yet emitted. Some may have been
-    /// through the first pass already; scrubbing them again changes nothing
-    /// the old scrubber knew about.
-    pub fn into_pending(mut self) -> Vec<u8> {
-        self.fragment_pending.append(&mut self.pending);
-        self.fragment_pending
+    /// What the stream has held back so far, for `Scrubber::resume`.
+    pub fn into_pending(self) -> Pending {
+        self.pending
     }
 }
 
