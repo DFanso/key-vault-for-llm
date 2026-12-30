@@ -26,10 +26,11 @@ What kv does:
 
     A secret that holds a byte of a group doesn't stop at that group; the
     other groups still end it. A secret without a backslash also stops at
-    the start of a run of backslashes that comes right before one of its
-    stop bytes. So JSON written inside JSON (`{\"token\":\"T\"}`), at any
-    depth, and a Windows path that ends in a backslash stay valid, unless
-    the replaced stretch reaches its limit inside such a run. The
+    the start of a run of up to 32 backslashes right before one of its
+    stop bytes, if the run starts within the limit below. So JSON written
+    inside JSON (`{\"token\":\"T\"}`), nested as deep as six levels
+    (31 backslashes before the quote), and a Windows path that ends in a
+    backslash stay valid. A longer run is token text. The
     replaced stretch never reaches further than that kind of form could for
     a secret of that length, apart from finishing a character it would
     otherwise end inside.

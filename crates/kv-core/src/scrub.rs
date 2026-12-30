@@ -60,12 +60,18 @@ const OTHER: usize = 4;
 /// `&`, `;` and `,`, which part query strings and connection strings.
 const LIST: usize = 8;
 /// Not a group: the value holds a backslash. A value that holds none also
-/// stops at the start of a run of backslashes that ends right before one
-/// of its stop bytes, within its cap, so a token in JSON written inside
-/// JSON (`\"token\":\"T\"`, `\\\"`, and so on) leaves the escapes of
-/// the closing quote alone, and so does a Windows path that ends in a
-/// backslash.
+/// stops at the start of a run of up to `MAX_BACKSLASH_RUN` backslashes
+/// that starts within its cap and ends right before one of its stop bytes,
+/// so a token in JSON written inside JSON (`\"token\":\"T\"`, `\\\"`,
+/// and so on) leaves the escapes of the closing quote alone, and so does a
+/// Windows path that ends in a backslash. Where the run starts is all that
+/// is compared with the cap, so a span's end only grows with its cap, as
+/// `Span::join` needs.
 const BACKSLASH: usize = 16;
+
+/// A longer run of backslashes is token text. Escapes nest far less deep,
+/// and a stream need hold no more of a run than this.
+const MAX_BACKSLASH_RUN: usize = 32;
 
 /// The group of stops `byte` is in, or 0.
 const fn stop_group(byte: u8) -> usize {
@@ -258,54 +264,51 @@ fn insert(spans: &mut Vec<Span>, mut span: Span) {
 struct Stops<'a> {
     input: &'a [u8],
     /// Per kind of stops (`stops_of`): the first stop at or after `.0` is
-    /// at `.1`, standing for the stop byte at `.2`.
-    known: [(usize, usize, usize); 32],
+    /// at `.1`.
+    known: [(usize, usize); 32],
 }
 
 impl<'a> Stops<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
             input,
-            known: [(usize::MAX, 0, 0); 32],
+            known: [(usize::MAX, 0); 32],
         }
     }
 
-    /// The first stop of `kind` (`stops_of`) at or after `from`, and the
-    /// stop byte it stands for. That is the same place, except for a run of
-    /// backslashes that ends right before a stop byte: the run's start, and
-    /// the byte after it. `input.len()` for both when there is none. A run
-    /// at the end of the input is not one yet: what follows it decides.
-    fn first(&mut self, kind: usize, from: usize) -> (usize, usize) {
-        let (known_from, at, byte) = self.known[kind];
+    /// The first stop of `kind` (`stops_of`) at or after `from`
+    /// (`input.len()` when none is): a stop byte, or the start of a short
+    /// run of backslashes right before one. A run at the end of the input
+    /// is not one yet: what follows it decides (`trailing_run`).
+    fn first(&mut self, kind: usize, from: usize) -> usize {
+        let (known_from, at) = self.known[kind];
         if known_from <= from && from <= at {
-            return (at, byte);
+            return at;
         }
         let input = self.input;
         let set = &STOP_SETS[kind & 15];
         let backslash = kind & BACKSLASH == 0;
         let mut at = from;
-        let found = loop {
-            let Some(&b) = input.get(at) else {
-                break (input.len(), input.len());
-            };
+        while let Some(&b) = input.get(at) {
             if has(set, b) {
-                break (at, at);
+                break;
             }
             if backslash && b == b'\\' {
                 let after = input[at..]
                     .iter()
                     .position(|&b| b != b'\\')
                     .map_or(input.len(), |run| at + run);
-                if input.get(after).is_some_and(|&b| has(set, b)) {
-                    break (at, after);
+                if after - at <= MAX_BACKSLASH_RUN && input.get(after).is_some_and(|&b| has(set, b))
+                {
+                    break;
                 }
                 at = after;
                 continue;
             }
             at += 1;
-        };
-        self.known[kind] = (from, found.0, found.1);
-        found
+        }
+        self.known[kind] = (from, at);
+        at
     }
 }
 
@@ -480,12 +483,17 @@ fn entry<'e>(
 /// runs out first and more could follow.
 fn settle(stops: &mut Stops, span: &mut Span, kind: usize, from: usize, limit: usize, eof: bool) {
     let input = stops.input;
-    // A run of backslashes counts only if the stop byte after it is within
-    // the cap, so one at the end, which bytes still to come could make a
-    // stop, never moves an end the cap decides.
-    let (stop, byte) = stops.first(kind, from);
-    let end = if byte < input.len() && byte <= limit {
+    let stop = stops.first(kind, from);
+    let end = if stop < input.len() && stop <= limit {
         stop
+    } else if !eof
+        && kind & BACKSLASH == 0
+        && trailing_run(input, from).is_some_and(|start| start <= limit)
+    {
+        // A short run of backslashes at the end, starting within the cap,
+        // may yet be a stop once the byte after it comes.
+        span.runs.push(Run { stops: kind, limit });
+        return;
     } else if limit <= input.len() {
         // The cap: never inside a character. A character is at most four
         // bytes, so go on at most three, also over bytes that are not
@@ -511,6 +519,17 @@ fn settle(stops: &mut Stops, span: &mut Span, kind: usize, from: usize, limit: u
         return;
     };
     span.covered = span.covered.max(end);
+}
+
+/// Where a run of backslashes at the end of `input`, from `from` on,
+/// starts, if it is short enough to be a stop yet.
+fn trailing_run(input: &[u8], from: usize) -> Option<usize> {
+    let run = input[from.min(input.len())..]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    (run > 0 && run <= MAX_BACKSLASH_RUN).then(|| input.len() - run)
 }
 
 fn is_continuation(byte: u8) -> bool {
@@ -688,10 +707,11 @@ impl Scrubber {
                 out.extend_from_slice(&self.labels[span.label]);
             }
             // A run of backslashes at the end may yet be a stop, once the
-            // byte after it comes, and a stop there is at its start. It
-            // lies within an undecided cap, so this holds back no more.
+            // byte after it comes, and a stop there is at its start, so it
+            // is held whole. Of a longer run, enough is held to tell it is
+            // too long.
             let run = input.iter().rev().take_while(|&&b| b == b'\\').count();
-            let tail = (len - run).max(span.start);
+            let tail = (len - run.min(MAX_BACKSLASH_RUN + 1)).max(span.start);
             let keep = if span.runs.is_empty() {
                 hold
             } else {

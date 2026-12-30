@@ -764,6 +764,59 @@ fn a_run_of_backslashes_before_a_stop_is_left_whole() {
 }
 
 #[test]
+fn spans_of_one_value_with_different_caps_end_alike_streamed_or_not() {
+    // The JSON form's anchor `\/abcdefghijk` at 0 has its cap at 282, the
+    // raw anchor at 1 at 283. The run of backslashes is at 281 and 282, the
+    // quote after it at 283. Both spans end where the run starts, so a
+    // stream that has joined them ends there too.
+    let value = "/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ";
+    assert_eq!(value.len(), 47);
+    let s = Scrubber::new([("h", value)]);
+    let input = format!("\\/abcdefghijk{}\\\\\" tail", "Q".repeat(268));
+    assert_eq!(&input[281..284], "\\\\\"");
+    let out = one_shot_and_streamed(&s, input.as_bytes());
+    assert_eq!(out, b"[kv:h]\\\\\" tail");
+}
+
+#[test]
+fn a_run_of_more_than_32_backslashes_is_token_text() {
+    let s = Scrubber::new([("tok", KEY)]);
+    for (run, expected) in [
+        (32, format!("[kv:tok]{}\" tail", "\\".repeat(32))),
+        (33, "[kv:tok]\" tail".to_owned()),
+        (100, "[kv:tok]\" tail".to_owned()),
+    ] {
+        let input = format!("{KEY}{}\" tail", "\\".repeat(run));
+        let out = one_shot_and_streamed(&s, input.as_bytes());
+        assert_eq!(String::from_utf8(out).unwrap(), expected, "{run}");
+    }
+}
+
+#[test]
+fn a_long_run_of_backslashes_streamed_a_byte_at_a_time_scans_quickly() {
+    // A stream holds at most 33 bytes of a run, so feeding a long one a
+    // byte at a time does not rescan it all each time.
+    let value: String = (0..4096).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let s = Scrubber::new([("blob", value.as_str())]);
+    let mut input = value.clone().into_bytes();
+    input.extend(std::iter::repeat_n(b'\\', 24 * 1024));
+    input.extend_from_slice(b"\" tail");
+    let started = Instant::now();
+    let mut stream = s.stream();
+    let mut out = Vec::new();
+    for byte in &input {
+        out.extend(stream.push(std::slice::from_ref(byte)));
+    }
+    out.extend(stream.finish());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(out, s.scrub(&input));
+}
+
+#[test]
 fn resuming_onto_another_scrubber_while_a_span_is_open_ends_it_the_same() {
     // Once the anchor is seen, the label is out, and a scrubber the stream
     // moves to still ends the span where this one would, whether it has
@@ -1722,6 +1775,40 @@ proptest! {
             streamed.extend(stream.finish());
             prop_assert_eq!(&streamed, &out);
         }
+    }
+
+    #[test]
+    fn spans_with_different_caps_and_a_run_between_them_stream_as_one_shot(
+        rest in "[a-zA-Z0-9]{30,70}",
+        before_cap in 0usize..48,
+        run in 1usize..40,
+        stop in prop::sample::select(vec!["\"", " ", "\n", "&", "x"]),
+        cuts in prop::collection::vec(any::<usize>(), 0..6),
+    ) {
+        // A value starting with `/`: its `\/` JSON form and its raw form
+        // anchor one byte apart with caps one byte apart, and a run of
+        // backslashes starts somewhere around both caps.
+        let value = format!("/{rest}");
+        let s = Scrubber::new([("h", value.as_str())]);
+        let anchor = scrub::MIN_FRAGMENT_LEN.max(value.len().div_ceil(4));
+        let cap = 6 * value.len();
+        let mut input = format!("\\{}", &value[..anchor]);
+        let start = (cap + 4).saturating_sub(before_cap).max(input.len());
+        input.push_str(&"Q".repeat(start - input.len()));
+        input.push_str(&"\\".repeat(run));
+        input.push_str(stop);
+        input.push_str(" tail");
+        let input = input.into_bytes();
+        let out = s.scrub(&input);
+        prop_assert!(out.starts_with(b"[kv:h]"));
+        let mut stream = s.stream();
+        let mut streamed = Vec::new();
+        for chunk in chunked(&input, &cuts) {
+            streamed.extend(stream.push(chunk));
+            stream = s.resume(stream.into_pending());
+        }
+        streamed.extend(stream.finish());
+        prop_assert_eq!(streamed, out);
     }
 
     #[test]
