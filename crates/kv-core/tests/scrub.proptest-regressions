@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc d4f5a587a5afdeb6cb83064966cd73c4dc4f29fbddd37b2c9b62caef0c463454 # shrinks to secret = "_A=a_-=-+A=0+++0=aaA", noise = "aAaaa_0A+_0++AAAa=0A-0aA_0A0a=a_Aa++_==_0=A_=A__+Aa++=__=aAa", keep = Index(2305843009213693952), next = 32, size = 1
+cc 4a6bb220134bf059b28793235c1aff806397cd732b234e9dfa9763764ee0ed5d # shrinks to base = "秘é:\"中\"中\"éa:a中a🔑", extra = ['中', '/', 'é'], keep = Index(11529215046068469760), tail = Index(0), pieces = [(8156195070854268828, 12377600154772769440, [], ",,;\n;\n"), (1417889988495451735, 7343291352728621487, [], ""), (6273618913645547600, 10864582692374574969, [], ";,\n \n,"), (13945926087594819342, 11242070275114584381, [], "\n;;,\n\n,;"), (9335004601073674638, 5116655596934938780, [], "\n  ")], cuts = [7645307589165043920]
+cc dc3387a41b6bca040c5281a6737cb19fc31856394647b54181b37b3cb466a8e4 # shrinks to a = "0AAaaA+0Aa0A_a", other = "a+a-=_=AaAaa0aa=+A+0AA_+==+=AAaAaAaaA0+Aa=0==aA", spaced = true, pieces = [(false, Index(1785168781326730802), Index(17361641481138401521), [], " ")], cuts = []

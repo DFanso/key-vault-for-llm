@@ -32,7 +32,13 @@ fn a_secret_in_another_case_is_still_scrubbed() {
 #[test]
 fn replaces_raw_value_with_handle_label() {
     let s = Scrubber::new([("openrouter", KEY)]);
-    assert_eq!(scrub(&s, &format!("key={KEY};")), "key=[kv:openrouter];");
+    assert_eq!(
+        scrub(&s, &format!("key={KEY} ok")),
+        "key=[kv:openrouter] ok"
+    );
+    // Token text after a whole value goes with it, as it would after a
+    // start of one (`a_whole_value_and_its_start_come_back_the_same`).
+    assert_eq!(scrub(&s, &format!("key={KEY};x=1")), "key=[kv:openrouter]");
 }
 
 #[test]
@@ -65,9 +71,11 @@ fn replaces_percent_and_json_encoded_db_passwords() {
     let percent = percent_encode(password.as_bytes(), NON_ALPHANUMERIC).to_string();
     let json = serde_json::to_string(password).unwrap();
     assert_eq!(scrub(&s, &percent), "[kv:prod-db]");
+    // The password holds a quote, so nothing but its cap ends its span:
+    // the rest of this short body goes with it.
     assert_eq!(
         scrub(&s, &format!("{{\"pw\":{json}}}")),
-        "{\"pw\":\"[kv:prod-db]\"}"
+        "{\"pw\":\"[kv:prod-db]"
     );
     let component = "p%40ss%22word%2Fwith%3Achars";
     assert_eq!(scrub(&s, component), "[kv:prod-db]");
@@ -88,10 +96,7 @@ fn replaces_url_encodings_from_common_libraries() {
 #[test]
 fn replaces_form_encoding_with_plus_for_space() {
     let s = Scrubber::new([("pw", "correct horse battery staple")]);
-    assert_eq!(
-        scrub(&s, "pw=correct+horse+battery+staple&x=1"),
-        "pw=[kv:pw]&x=1"
-    );
+    assert_eq!(scrub(&s, "pw=correct+horse+battery+staple"), "pw=[kv:pw]");
 }
 
 #[test]
@@ -99,14 +104,14 @@ fn replaces_json_escape_styles_from_common_libraries() {
     let s = Scrubber::new([("prod-db", r#"p@ss"word/with:chars"#)]);
     assert_eq!(
         scrub(&s, r#"{"pw":"p@ss\"word\/with:chars"}"#),
-        r#"{"pw":"[kv:prod-db]"}"#
+        r#"{"pw":"[kv:prod-db]"#
     );
     let s = Scrubber::new([("pw", "pässwörd-sëcret")]);
     for encoded in [
         r#""p\u00e4ssw\u00f6rd-s\u00ebcret""#,
         r#""p\u00E4ssw\u00F6rd-s\u00EBcret""#,
     ] {
-        assert_eq!(scrub(&s, encoded), r#""[kv:pw]""#, "{encoded}");
+        assert_eq!(scrub(&s, encoded), r#""[kv:pw]"#, "{encoded}");
     }
 }
 
@@ -323,9 +328,9 @@ fn resuming_on_a_scrubber_without_secrets_keeps_the_held_bytes() {
 
 #[test]
 fn resuming_does_not_replace_a_label_again() {
-    // The second pass holds back "[kv:long]", which could start the third
-    // value; on resume it must not go through the first pass again and
-    // become the second value's label.
+    // The stream holds back "[kv:long]", which could start the third
+    // value; on resume it must not be scanned again and become the second
+    // value's label.
     let s = Scrubber::new([
         ("long", "top-secret-value"),
         ("b", "[kv:long]"),
@@ -337,13 +342,13 @@ fn resuming_does_not_replace_a_label_again() {
     out.extend(stream.push(b"!"));
     out.extend(stream.finish());
     assert_eq!(out, s.scrub(b"top-secret-value!"));
-    assert_eq!(String::from_utf8(out).unwrap(), "[kv:long]!");
+    assert_eq!(String::from_utf8(out).unwrap(), "[kv:long]");
 }
 
 #[test]
 fn a_short_value_held_back_is_caught_by_the_newer_scrubber() {
-    // Nine characters is too short for the second pass, so what the old
-    // scrubber held back has to go through the new one's first pass.
+    // Nine characters is too short for an anchor, so what the old scrubber
+    // held back has to be matched whole by the new one.
     const LONG: &str = "abcd-1234-efgh-5678";
     let old = Scrubber::new([("long", LONG)]);
     let new = Scrubber::new([("long", LONG), ("pin", "abcd-1234")]);
@@ -365,12 +370,9 @@ fn a_label_is_not_taken_for_the_start_of_another_value() {
     ]);
     let cases = [
         (KEY.to_string(), "[kv:openrouter]"),
-        (format!("x {KEY}..."), "x [kv:openrouter]..."),
-        // What is left of a value stops where a label starts.
-        (
-            format!("start-of-it-abcd{KEY}"),
-            "[kv:third][kv:openrouter]",
-        ),
+        (format!("x {KEY} ..."), "x [kv:openrouter] ..."),
+        // A label in the text is only text: its value's span covers it.
+        (format!("start-of-it-abcd{KEY}"), "[kv:third]"),
     ];
     for (input, expected) in cases {
         assert_eq!(scrub(&s, &input), expected, "{input:?}");
@@ -401,7 +403,7 @@ fn a_long_value_of_one_letter_builds_quickly() {
         "{:?}",
         start.elapsed()
     );
-    assert_eq!(scrub(&s, &format!("x{value}y")), "x[kv:blob]y");
+    assert_eq!(scrub(&s, &format!("x{value} y")), "x[kv:blob] y");
 }
 
 /// What a stream makes of `input`, pushed in chunks of `size` bytes and
@@ -526,7 +528,9 @@ fn a_passphrase_cut_short_is_replaced_across_its_spaces() {
 /// The anchored forms of `secret`, as the scrubber builds them: each form
 /// with how many of its bytes are its anchor.
 fn anchored_forms(secret: &str) -> Vec<(String, usize)> {
-    let mut m = scrub::MIN_FRAGMENT_LEN.max(secret.len().div_ceil(4));
+    let mut m = scrub::MIN_FRAGMENT_LEN
+        .max(secret.len().div_ceil(4))
+        .min(secret.len());
     while !secret.is_char_boundary(m) {
         m += 1;
     }
@@ -547,7 +551,7 @@ fn anchored_forms(secret: &str) -> Vec<(String, usize)> {
 fn no_byte_after_any_anchor_changes_the_output() {
     // For every form, every position after its anchor and every byte: the
     // real form cut there and a fake that shares only the anchor come back
-    // the same.
+    // the same, the whole form among them.
     for secret in [
         KEY,
         "Zq9!xR2#mK7vW4pL$db-internal/5432",
@@ -567,10 +571,6 @@ fn no_byte_after_any_anchor_changes_the_output() {
                 .collect();
             for k in anchor..form.len() {
                 for byte in 0..=255u8 {
-                    if k + 1 == form.len() && byte == form[k] {
-                        // The whole form: the first pass, which needs all of it.
-                        continue;
-                    }
                     let mut real = b"x=".to_vec();
                     real.extend_from_slice(&form[..k]);
                     real.push(byte);
@@ -685,17 +685,87 @@ fn a_span_open_across_a_resume_onto_another_scrubber_still_ends() {
 }
 
 #[test]
-fn a_value_holding_another_stops_where_its_label_starts() {
-    // The first pass replaces the inner value, and a span ends where a label
-    // starts, so what comes after the inner value is not caught.
+fn a_value_holding_another_is_replaced_whole() {
+    // The inner value's span starts inside the outer one's and joins it.
     let s = Scrubber::new([
         ("inner", "inner-secret-value"),
         ("outer", "abcdefghijkl-inner-secret-value-tail"),
+        ("pin", "pin-1234"),
+        ("holder", "mnopqrstuvwx-pin-1234-rest-of-it"),
     ]);
     assert_eq!(
-        scrub(&s, "abcdefghijkl-inner-secret-value-ta…"),
-        "[kv:outer][kv:inner]-ta…"
+        scrub(&s, "abcdefghijkl-inner-secret-value-ta… x"),
+        "[kv:outer]… x"
     );
+    // So does a value too short to have an anchor.
+    assert_eq!(
+        scrub(&s, "mnopqrstuvwx-pin-1234-rest-of-it x"),
+        "[kv:holder] x"
+    );
+    assert_eq!(scrub(&s, "a pin-1234 b"), "a [kv:pin] b");
+}
+
+#[test]
+fn a_whole_value_and_its_start_come_back_the_same() {
+    // Followed by the same text, a whole value and a start of one with
+    // other bytes after it give the same output, so an agent that knows
+    // an anchor can't test guesses at the rest.
+    for secret in [KEY, "tk-test-q7mz84kd", "pass phrase with spaces 42"] {
+        let s = Scrubber::new([("h", secret)]);
+        for (form, anchor) in anchored_forms(secret) {
+            let fake: String = form[..anchor]
+                .chars()
+                .chain(
+                    form[anchor..]
+                        .chars()
+                        .map(|c| if c == 'Q' { 'R' } else { 'Q' }),
+                )
+                .collect();
+            for before in [
+                "",
+                "x=",
+                &format!("{} ", &form[..anchor]),
+                &format!("{}QQ", &form[..anchor]),
+            ] {
+                for after in ["", "QQQQ", " rest", "QQ\nmore", "\"}", ";x=1 y"] {
+                    let whole = format!("{before}{form}{after}");
+                    let guess = format!("{before}{fake}{after}");
+                    assert_eq!(
+                        s.scrub(whole.as_bytes()),
+                        s.scrub(guess.as_bytes()),
+                        "{whole:?} and {guess:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cap_backs_up_no_more_than_three_bytes_in_a_stream_or_not() {
+    // A value with a space, so nothing but its cap ends its span. Its
+    // base64 form at offset 0 is 38 characters, so the cap falls on a
+    // stray continuation byte after an emoji: both ways back up three
+    // bytes and no further.
+    let value = "abcdefghijkl mnopqrstuvwxyz01";
+    assert_eq!(value.len(), 29);
+    let s = Scrubber::new([("a", value)]);
+    let mut input = b"YWJjZGVmZ2hpamts".to_vec();
+    input.resize(34, b'Q');
+    input.extend_from_slice("😀".as_bytes());
+    input.push(0x80);
+    input.extend_from_slice(b"\x01tail");
+    let whole = s.scrub(&input);
+    assert!(whole.starts_with(b"[kv:a]"), "{whole:?}");
+    assert!(whole.ends_with(b"\x80\x01tail"), "{whole:?}");
+    for cut in 0..=input.len() {
+        let mut stream = s.stream();
+        let mut out = stream.push(&input[..cut]);
+        let mut stream = s.resume(stream.into_pending());
+        out.extend(stream.push(&input[cut..]));
+        out.extend(stream.finish());
+        assert_eq!(out, whole, "cut at {cut}");
+    }
 }
 
 #[test]
@@ -735,16 +805,19 @@ fn a_long_value_of_one_letter_scans_quickly() {
 }
 
 #[test]
-fn a_stream_holds_back_the_longest_possible_start_of_a_long_secret() {
+fn a_stream_puts_a_label_out_once_the_anchor_is_seen() {
     let value: String = (0..4096).map(|i| (b'a' + (i % 26) as u8) as char).collect();
     let s = Scrubber::new([("blob", value.as_str())]);
     let mut stream = s.stream();
-    // Everything up to the start of the secret goes out at once; the rest
-    // could still become it.
-    let out = stream.push(format!("log line\n{}", &value[..4000]).as_bytes());
+    // Short of the anchor (a quarter of the value), the text could still
+    // become it, so it is held back.
+    let out = stream.push(format!("log line\n{}", &value[..1000]).as_bytes());
     assert_eq!(out, b"log line\n");
+    // Past it, the label goes out, and only where the span ends is open.
+    let out = stream.push(&value.as_bytes()[1000..4000]);
+    assert_eq!(out, b"[kv:blob]");
     let out = stream.push(format!("{} done\n", &value[4000..]).as_bytes());
-    assert_eq!(String::from_utf8(out).unwrap(), "[kv:blob] done\n");
+    assert_eq!(String::from_utf8(out).unwrap(), " done\n");
     assert!(stream.finish().is_empty());
 }
 
@@ -879,7 +952,7 @@ proptest! {
         cuts in prop::collection::vec(any::<usize>(), 0..8),
     ) {
         // The second value starts with the first one's label, so the
-        // second pass meets labels that look like its starts. The broker
+        // scrubber meets labels that look like its starts. The broker
         // resumes the stream on every read.
         let other = format!("[kv:h]{tail}");
         let s = Scrubber::new([("h", secret.as_str()), ("o", other.as_str())]);
@@ -1145,7 +1218,7 @@ fn a_value_is_measured_in_characters_not_bytes() {
     let s = Scrubber::new([("short", "秘密秘密秘密秘")]);
     assert!(s.is_empty());
     let s = Scrubber::new([("long", "秘密秘密秘密秘密")]);
-    assert_eq!(scrub(&s, "x秘密秘密秘密秘密y"), "x[kv:long]y");
+    assert_eq!(scrub(&s, "x秘密秘密秘密秘密 y"), "x[kv:long]");
 }
 
 #[test]
@@ -1157,6 +1230,92 @@ fn an_emoji_is_caught_as_a_json_surrogate_pair() {
 }
 
 proptest! {
+    #[test]
+    fn vaults_that_share_an_anchor_length_and_stop_bit_give_the_same_output(
+        a in "[a-zA-Z0-9_./+=-]{13,47}",
+        other in "[a-zA-Z0-9_./+=-]{47}",
+        spaced in any::<bool>(),
+        pieces in prop::collection::vec(
+            (
+                any::<bool>(),
+                any::<prop::sample::Index>(),
+                any::<prop::sample::Index>(),
+                prop::collection::vec(any::<u8>(), 0..4),
+                prop::sample::select(vec!["", " ", "QQQQ", "\n", "\"", "…", ";x=1"]),
+            ),
+            1..6,
+        ),
+        cuts in prop::collection::vec(any::<usize>(), 0..8),
+    ) {
+        // Two vaults whose values differ after the first quarter. Whatever
+        // an agent sends, starts, whole values or noise, both give the same
+        // output, so it can't tell which one it is talking to.
+        let anchor = scrub::MIN_FRAGMENT_LEN.max(a.len().div_ceil(4));
+        let mut a = a;
+        let mut b = format!("{}{}", &a[..anchor], &other[..a.len() - anchor]);
+        if spaced {
+            a.replace_range(a.len() - 1.., " ");
+            b.replace_range(b.len() - 1.., " ");
+        }
+        prop_assume!(a != b);
+        let sa = Scrubber::new([("h", a.as_str())]);
+        let sb = Scrubber::new([("h", b.as_str())]);
+        let mut input = Vec::new();
+        for (first, how, cut, noise, after) in &pieces {
+            let forms = anchored_forms(if *first { &a } else { &b });
+            let (form, _) = &forms[how.index(forms.len())];
+            input.extend_from_slice(&form.as_bytes()[..cut.index(form.len() + 1)]);
+            input.extend_from_slice(noise);
+            input.extend_from_slice(after.as_bytes());
+        }
+        let out = sa.scrub(&input);
+        prop_assert_eq!(&out, &sb.scrub(&input));
+        for s in [&sa, &sb] {
+            let mut stream = s.stream();
+            let mut streamed = Vec::new();
+            for chunk in chunked(&input, &cuts) {
+                streamed.extend(stream.push(chunk));
+                stream = s.resume(stream.into_pending());
+            }
+            streamed.extend(stream.finish());
+            prop_assert_eq!(&streamed, &out);
+        }
+    }
+
+    #[test]
+    fn stream_output_equals_one_shot_output_for_any_bytes(
+        secret in unicode_secret(),
+        pieces in prop::collection::vec(
+            (
+                any::<usize>(),
+                any::<prop::sample::Index>(),
+                prop::collection::vec(any::<u8>(), 0..6),
+            ),
+            1..6,
+        ),
+        cuts in prop::collection::vec(any::<usize>(), 0..10),
+    ) {
+        // Forms cut at any byte, not only between characters, with any
+        // bytes after them, so the input need not be UTF-8.
+        prop_assume!(scrub::cost(&secret) <= MAX_TOTAL_COST);
+        let s = Scrubber::new([("h", secret.as_str())]);
+        let forms = anchored_forms(&secret);
+        let mut input = Vec::new();
+        for (how, cut, noise) in &pieces {
+            let (form, _) = &forms[how % forms.len()];
+            input.extend_from_slice(&form.as_bytes()[..cut.index(form.len() + 1)]);
+            input.extend_from_slice(noise);
+        }
+        let mut stream = s.stream();
+        let mut streamed = Vec::new();
+        for chunk in chunked(&input, &cuts) {
+            streamed.extend(stream.push(chunk));
+            stream = s.resume(stream.into_pending());
+        }
+        streamed.extend(stream.finish());
+        prop_assert_eq!(streamed, s.scrub(&input));
+    }
+
     #[test]
     fn no_encoding_of_a_unicode_secret_survives(
         secret in unicode_secret(),

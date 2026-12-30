@@ -96,10 +96,8 @@ fn a_refused_request_logs_no_value_and_no_query() {
         .into_iter()
         .find(|l| l["action"] == "http_request")
         .unwrap();
-    assert_eq!(
-        line["summary"],
-        "GET https://evil.example/[kv:openrouter]/x?…"
-    );
+    // The token's span takes the token text after it, query included.
+    assert_eq!(line["summary"], "GET https://evil.example/[kv:openrouter]");
 }
 
 #[test]

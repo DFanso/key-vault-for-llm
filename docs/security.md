@@ -15,34 +15,39 @@ What kv does:
   program output, database results. So are their base64, hex, URL-encoded
   and JSON-escaped forms, in either letter case, and what is left of a
   secret, or of one of those forms, that is cut short.
-  - A secret cut short is caught when its first quarter, and at least 12
-    bytes of it, is shown. That start is replaced together with the text
-    after it, up to the first space, quote, control character or character
-    beyond ASCII. If the secret itself holds any of those, none of them
-    stop it. The span never reaches further than that kind of form could
-    for a secret of that length.
-  - What is replaced never depends on whether the text after that start
-    goes on like the secret, so the output can't be used to check guesses
-    at the rest of it character by character. Once an agent knows that
-    start, two things about the secret can still show: its exact length,
-    and one bit saying whether it holds any space, quote, control character
-    or character beyond ASCII.
+  - A secret is caught once its first quarter, and at least 12 bytes of
+    it, is shown. That start is replaced together with the text after it,
+    up to the first space, quote, backtick, `<`, `>`, control character or
+    character beyond ASCII. If the secret itself holds any of those, none
+    of them stop it. The replaced stretch never reaches further than that
+    kind of form could for a secret of that length.
+  - A whole secret is replaced the same way, text after it included, so a
+    whole secret and a start of one with other text after it come back
+    the same. A secret holding a quote, written into JSON, takes the rest
+    of that line with it, up to that limit. A secret of 12 bytes or less
+    is matched whole and replaced exactly.
+  - An agent can still test guesses at a secret's first quarter (at least
+    its first 12 bytes) as a whole, ignoring letter case: a right guess
+    comes back as `[kv:<handle>]`. For a random start that's out of reach.
+    For a short secret whose start is public or easy to guess, it gives
+    the start away. It can't test the rest: once it knows that start, the
+    output shows only the secret's exact length and one bit, whether the
+    secret holds any of the bytes above. Nothing comes out character by
+    character.
   - Text that only shares that start with a secret is replaced too. Where
     a secret's first quarter is public, ordinary text gets replaced. For
     example: a JWT, whose standard header plus `eyJzdWIiOi` fills the first
     quarter; an OpenSSH ed25519 key; a webhook URL; a short URL or
     connection string, where 12 bytes are `https://` plus four characters.
-    A mention of such an address can come back as `[kv:<handle>]`.
-  - For a secret that holds spaces or line breaks, a span crosses them.
-    So when its start is public, it can swallow the lines that follow, up
-    to the span's limit.
+    A mention of such an address can come back as `[kv:<handle>]`. Two
+    secrets that start alike come back under the first one's handle.
+  - For a secret that holds spaces or line breaks, the replaced stretch
+    crosses them. So when its start is public, it can swallow the lines
+    that follow, up to that limit.
   - Not caught:
     - values shorter than 8 characters;
+    - a secret cut shorter than its first quarter;
     - the end of a secret, or a piece from its middle, on its own;
-    - the rest of a longer secret that starts with a shorter one, once the
-      shorter one is replaced;
-    - the rest of a secret that holds another secret in the vault, since a
-      span stops where that one's `[kv:<handle>]` starts;
     - a value written some other way.
 - The vault file is encrypted with XChaCha20-Poly1305 under a key derived
   from your passphrase with Argon2id. While unlocked, the daemon holds the
