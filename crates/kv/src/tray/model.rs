@@ -276,15 +276,13 @@ fn request(approval: &Approval) -> Item {
     if let Some(body) = &approval.body {
         items.push(Item::Text(one_line(&format!("body {body}"), DETAIL_LEN)));
     }
-    if let Some(scope) = approval
-        .session_scope
-        .as_deref()
-        .filter(|_| approval.can_grant)
-    {
-        items.push(Item::Text(one_line(
+    if let Some(scope) = approval.grant_covers() {
+        // Cut in the middle, so a long origin keeps its end and port.
+        let line = flat(
             &format!("Allow for this session covers {scope}"),
-            DETAIL_LEN,
-        )));
+            usize::MAX,
+        );
+        items.push(Item::Text(cut_middle(&line, DETAIL_LEN).replace('&', "&&")));
     }
     items.push(Item::Text(format!(
         "Expires in {}s",
@@ -328,6 +326,21 @@ fn action(label: &str, action: Action) -> Item {
 /// a single one as a keyboard shortcut marker and do not show it.
 pub fn one_line(text: &str, max: usize) -> String {
     flat(text, max).replace('&', "&&")
+}
+
+/// `line` if it has at most `max` characters, or else its start and its
+/// end with "…" between them.
+pub fn cut_middle(line: &str, max: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max {
+        return line.to_owned();
+    }
+    let head = max.saturating_sub(1) / 2;
+    let tail = max.saturating_sub(1) - head;
+    let mut cut: String = chars[..head].iter().collect();
+    cut.push('…');
+    cut.extend(&chars[chars.len() - tail..]);
+    cut
 }
 
 /// `text` on one line of at most `max` characters: control characters and

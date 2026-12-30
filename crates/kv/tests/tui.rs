@@ -105,6 +105,29 @@ fn unlocked(approvals: Vec<Approval>) -> App {
 }
 
 #[test]
+fn a_request_says_what_s_covers() {
+    let mut scoped = approval(1, true);
+    scoped.session_scope = Some("GET requests to https://openrouter.ai".into());
+    let drawn = screen(&unlocked(vec![scoped]));
+    assert!(
+        drawn.contains("s covers GET requests to https://openrouter.ai"),
+        "{drawn}"
+    );
+
+    let older = approval(1, true);
+    let drawn = screen(&unlocked(vec![older]));
+    assert!(
+        drawn.contains("s covers any use of the handle (older kv daemon)"),
+        "{drawn}"
+    );
+
+    let mut once = approval(1, false);
+    once.session_scope = Some("GET requests to https://openrouter.ai".into());
+    let drawn = screen(&unlocked(vec![once]));
+    assert!(!drawn.contains("s covers"), "{drawn}");
+}
+
+#[test]
 fn the_passphrase_is_never_drawn_and_enter_sends_it() {
     let mut app = App::new();
     assert_eq!(app.screen(), Screen::Unlock);
