@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d4f5a587a5afdeb6cb83064966cd73c4dc4f29fbddd37b2c9b62caef0c463454 # shrinks to secret = "_A=a_-=-+A=0+++0=aaA", noise = "aAaaa_0A+_0++AAAa=0A-0aA_0A0a=a_Aa++_==_0=A_=A__+Aa++=__=aAa", keep = Index(2305843009213693952), next = 32, size = 1

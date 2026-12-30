@@ -13,12 +13,23 @@ What kv does:
   `kv tui`.
 - Secrets are replaced in everything the agent gets back: responses,
   program output, database results. So are their base64, hex, URL-encoded
-  and JSON-escaped forms, in either letter case, and the start of a secret,
-  or of one of those forms, that is cut short. A start counts when it is at
-  least 12 bytes and a quarter of that form long, and the text stops there
-  (an ellipsis, a quote, a space or the end of the output). Values shorter
-  than 8 characters are not scrubbed, nor is the end of a secret or a piece
-  from its middle on its own, nor a value written some other way.
+  and JSON-escaped forms, in either letter case, and what is left of a
+  secret, or of one of those forms, that is cut short.
+  - A secret cut short is caught when its first quarter, and at least 12
+    bytes of it, is shown. That start is replaced together with the token
+    text after it: up to a space, a quote, a control character or a
+    character beyond ASCII (unless the secret itself has those), and no
+    further than the whole secret would reach.
+  - What is replaced never depends on whether the text after that start
+    goes on like the secret, so the output can't be used to check guesses
+    at the rest of it. The cost is that text which only shares that start
+    with a secret is replaced too. For a secret whose first quarter is
+    public, such as a webhook URL, a mention of that address can come back
+    as `[kv:<handle>]`.
+  - Not caught: values shorter than 8 characters; the end of a secret or a
+    piece from its middle on its own; the rest of a longer secret that
+    starts with a shorter one, after the shorter one is replaced; a value
+    written some other way.
 - The vault file is encrypted with XChaCha20-Poly1305 under a key derived
   from your passphrase with Argon2id. While unlocked, the daemon holds the
   key in memory it locks against swapping (best effort) and keeps out of core

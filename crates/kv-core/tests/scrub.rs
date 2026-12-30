@@ -135,14 +135,15 @@ fn a_secret_cut_short_is_scrubbed() {
     let s = Scrubber::new([("openrouter", KEY)]);
     for (input, expected) in [
         ("token=sk-or-v1-0123…", "token=[kv:openrouter]…"),
-        ("token=sk-or-v1-0123...", "token=[kv:openrouter]..."),
+        // Dots and asterisks could be more of a token, so they go too.
+        ("token=sk-or-v1-0123...", "token=[kv:openrouter]"),
         (
             "{'token': 'sk-or-v1-01234567'}",
             "{'token': '[kv:openrouter]'}",
         ),
         ("\"sk-or-v1-0123\"", "\"[kv:openrouter]\""),
         ("sk-or-v1-0123456789 rest", "[kv:openrouter] rest"),
-        ("sk-or-v1-0123****", "[kv:openrouter]****"),
+        ("sk-or-v1-0123****", "[kv:openrouter]"),
         ("ends with sk-or-v1-0123", "ends with [kv:openrouter]"),
     ] {
         assert_eq!(scrub(&s, input), expected, "{input}");
@@ -150,11 +151,14 @@ fn a_secret_cut_short_is_scrubbed() {
 }
 
 #[test]
-fn a_value_that_shares_the_start_and_goes_on_is_left_alone() {
+fn text_that_shares_an_anchor_is_replaced_whatever_follows() {
     let s = Scrubber::new([("openrouter", KEY)]);
-    // Another token: it agrees for 13 bytes, then keeps going.
-    let other = "sk-or-v1-0123zzzzzzzzzzzz";
-    assert_eq!(scrub(&s, other), other);
+    // Another token that agrees for 13 bytes and then goes on. Leaving it
+    // alone would tell an agent where a guess stopped being right.
+    assert_eq!(
+        scrub(&s, "x sk-or-v1-0123zzzzzzzzzzzz y"),
+        "x [kv:openrouter] y"
+    );
 }
 
 #[test]
@@ -172,20 +176,33 @@ fn a_long_value_needs_a_quarter_of_it_shown() {
 fn an_encoded_secret_cut_short_is_scrubbed() {
     let s = Scrubber::new([("openrouter", KEY)]);
     let hex = hex::encode(KEY);
-    assert_eq!(scrub(&s, &format!("{}…", &hex[..20])), "[kv:openrouter]…");
+    assert_eq!(scrub(&s, &format!("{}…", &hex[..24])), "[kv:openrouter]…");
     let b64 = STANDARD.encode(KEY);
     assert_eq!(
         scrub(&s, &format!("{} more", &b64[..20])),
         "[kv:openrouter] more"
     );
+    // Base64 of a value already cut short ends in characters of its own
+    // (and padding), which the span takes in.
+    for n in [14, 16, 20] {
+        let encoded = STANDARD.encode(&KEY[..n]);
+        assert_eq!(
+            scrub(&s, &format!("{encoded} more")),
+            "[kv:openrouter] more",
+            "{n} bytes"
+        );
+    }
 }
 
 #[test]
 fn a_unicode_secret_cut_short_is_scrubbed_on_a_character_boundary() {
     let s = Scrubber::new([("pw", "pässwörd-sëcret-0123")]);
-    assert_eq!(scrub(&s, "pw: pässwörd-s…"), "pw: [kv:pw]…");
-    // A different letter after the shared start: not this secret cut short.
-    assert_eq!(scrub(&s, "pässwörd-sècret"), "pässwörd-sècret");
+    // Characters beyond ASCII don't end a span for a value that has them.
+    assert_eq!(scrub(&s, "pw: pässwörd-s… done"), "pw: [kv:pw] done");
+    assert_eq!(scrub(&s, "pässwörd-sècret done"), "[kv:pw] done");
+    // A cap that falls inside a character backs up to its start.
+    let out = scrub(&s, "pässwörd-sëcretéééééé");
+    assert!(out.starts_with("[kv:pw]"), "{out}");
 }
 
 #[test]
@@ -196,7 +213,7 @@ fn a_secret_cut_short_and_split_at_every_position_is_still_caught() {
     let whole = s.scrub(bytes);
     assert_eq!(
         String::from_utf8(whole.clone()).unwrap(),
-        "a [kv:openrouter]… b sk-or-v1-0123zzzz c [kv:openrouter]"
+        "a [kv:openrouter]… b [kv:openrouter] c [kv:openrouter]"
     );
     for cut in 0..=bytes.len() {
         let mut stream = s.stream();
@@ -383,6 +400,150 @@ fn a_long_value_of_one_letter_builds_quickly() {
         start.elapsed()
     );
     assert_eq!(scrub(&s, &format!("x{value}y")), "x[kv:blob]y");
+}
+
+/// What a stream makes of `input`, pushed in chunks of `size` bytes and
+/// resumed after each, as `kv run` does.
+fn streamed(s: &Scrubber, input: &[u8], size: usize) -> Vec<u8> {
+    let mut stream = s.stream();
+    let mut out = Vec::new();
+    for chunk in input.chunks(size.max(1)) {
+        out.extend(stream.push(chunk));
+        stream = s.resume(stream.into_pending());
+    }
+    out.extend(stream.finish());
+    out
+}
+
+#[test]
+fn the_output_does_not_tell_whether_a_guess_is_right() {
+    // The start of a webhook URL is public. If what follows decided what
+    // is replaced, an agent could echo guesses and read the rest of it one
+    // character at a time.
+    const HOOK: &str =
+        "https://hooks.example.com/services/T0123ABCD/B0456EFGH/aB3dE6gH9jK2mN5pQ8sT1vW4";
+    let s = Scrubber::new([("slack", HOOK)]);
+    let anchor = HOOK.len().div_ceil(4).max(scrub::MIN_FRAGMENT_LEN);
+    // The same length as the secret, the same anchor, then other bytes.
+    let fake: String = HOOK[..anchor]
+        .chars()
+        .chain(
+            HOOK[anchor..]
+                .chars()
+                .map(|c| if c == 'Z' { 'Y' } else { 'Z' }),
+        )
+        .collect();
+    for k in anchor..HOOK.len() {
+        for c in (0x20u8..0x7F).map(char::from) {
+            let real = format!("{}{c} rest", &HOOK[..k]);
+            let guess = format!("{}{c} rest", &fake[..k]);
+            assert_eq!(
+                s.scrub(real.as_bytes()),
+                s.scrub(guess.as_bytes()),
+                "{real:?} and {guess:?}"
+            );
+        }
+    }
+    assert_eq!(
+        scrub(&s, &format!("{}… rest", &HOOK[..60])),
+        "[kv:slack]… rest"
+    );
+}
+
+#[test]
+fn text_after_an_anchor_is_replaced_up_to_the_cap() {
+    let s = Scrubber::new([("openrouter", KEY)]);
+    // Twelve bytes of the key, then 100 that aren't: the span reaches as
+    // far as the whole key would, and no further.
+    let input = format!("{}{} end", &KEY[..12], "x".repeat(100));
+    let expected = format!("[kv:openrouter]{} end", "x".repeat(100 - (KEY.len() - 12)));
+    assert_eq!(scrub(&s, &input), expected);
+    for size in [1, 5, 64] {
+        assert_eq!(streamed(&s, input.as_bytes(), size), expected.as_bytes());
+    }
+}
+
+#[test]
+fn a_span_that_runs_into_another_value_leaves_none_of_it() {
+    let s = Scrubber::new([
+        ("a", "abcdefghijklmnopqrstuvwx"),
+        ("b", "QRSTUVWXYZ0123456789abcd"),
+    ]);
+    // The first span ends at its cap, inside the second value's start:
+    // the spans join, so nothing of either is left.
+    let input = "abcdefghijklmnop.QRSTUVWXYZ012… end";
+    assert_eq!(scrub(&s, input), "[kv:a]… end");
+    for size in 1..8 {
+        assert_eq!(
+            streamed(&s, input.as_bytes(), size),
+            s.scrub(input.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn an_encoded_anchor_spells_as_much_of_the_value_as_a_raw_one() {
+    let value = "!@#$abcdefghijkl";
+    let s = Scrubber::new([("p", value)]);
+    let anchor = scrub::MIN_FRAGMENT_LEN;
+    let percent = |n: usize| percent_encode(&value.as_bytes()[..n], NON_ALPHANUMERIC).to_string();
+    // Twelve encoded bytes are only four of the value.
+    assert_eq!(
+        scrub(&s, &format!("q={} x", percent(4))),
+        format!("q={} x", percent(4))
+    );
+    assert_eq!(
+        scrub(&s, &format!("q={} x", percent(anchor - 1))),
+        format!("q={} x", percent(anchor - 1))
+    );
+    assert_eq!(scrub(&s, &format!("q={} x", percent(anchor))), "q=[kv:p] x");
+    let hex = hex::encode(value);
+    let short = &hex[..2 * anchor - 2];
+    assert_eq!(scrub(&s, &format!("{short} x")), format!("{short} x"));
+    assert_eq!(scrub(&s, &format!("{} x", &hex[..2 * anchor])), "[kv:p] x");
+}
+
+#[test]
+fn a_passphrase_cut_short_is_replaced_across_its_spaces() {
+    let s = Scrubber::new([("pw", "correct horse battery staple")]);
+    assert_eq!(scrub(&s, "pw: correct horse batt…"), "pw: [kv:pw]…");
+    // A value without spaces stops at the first one.
+    let s = Scrubber::new([("openrouter", KEY)]);
+    assert_eq!(scrub(&s, "sk-or-v1-0123 abc"), "[kv:openrouter] abc");
+}
+
+#[test]
+fn a_long_value_of_one_letter_scans_quickly() {
+    // Overlapping anchors at every position: the scan must stay linear,
+    // and a stream must not hold the whole run back.
+    let value = "a".repeat(4096);
+    let s = Scrubber::new([("blob", value.as_str())]);
+    let unit = format!("{}Z", "a".repeat(4095));
+    let input = unit.repeat(256);
+    let start = Instant::now();
+    let out = s.scrub(input.as_bytes());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(out, b"[kv:blob]");
+    let start = Instant::now();
+    let mut stream = s.stream();
+    let first = stream.push(&input.as_bytes()[..64 * 1024]);
+    assert_eq!(first, b"[kv:blob]");
+    let mut out = first;
+    for chunk in input.as_bytes()[64 * 1024..].chunks(64 * 1024) {
+        out.extend(stream.push(chunk));
+        stream = s.resume(stream.into_pending());
+    }
+    out.extend(stream.finish());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(out, b"[kv:blob]");
 }
 
 #[test]
@@ -573,6 +734,27 @@ proptest! {
         let out = String::from_utf8(out).unwrap();
         prop_assert!(!out.contains(shown), "{:?} survived in {:?}", shown, out);
         prop_assert!(out.contains("[kv:h]"), "nothing replaced in {:?}", out);
+    }
+
+    #[test]
+    fn what_follows_an_anchor_does_not_change_the_output(
+        secret in "[a-zA-Z0-9_./+=-]{13,60}",
+        noise in "[a-zA-Z0-9_./+=-]{60}",
+        keep in any::<prop::sample::Index>(),
+        next in 0x20u8..0x7F,
+        size in 1usize..9,
+    ) {
+        // An agent can echo any guess for the bytes after an anchor. What
+        // comes back must be the same whether the guess is right or not.
+        let s = Scrubber::new([("h", secret.as_str())]);
+        let anchor = scrub::MIN_FRAGMENT_LEN.max(secret.len().div_ceil(4));
+        let k = anchor + keep.index(secret.len() - anchor);
+        let fake = format!("{}{}", &secret[..anchor], &noise[..k - anchor]);
+        let c = char::from(next);
+        let real = format!("x={}{c} rest", &secret[..k]);
+        let guess = format!("x={fake}{c} rest");
+        prop_assert_eq!(s.scrub(real.as_bytes()), s.scrub(guess.as_bytes()));
+        prop_assert_eq!(streamed(&s, guess.as_bytes(), size), s.scrub(guess.as_bytes()));
     }
 
     #[test]

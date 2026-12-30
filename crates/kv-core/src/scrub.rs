@@ -1,18 +1,26 @@
 //! Replaces secret values, and common encodings of them, in tool output.
 //!
 //! Two passes. The first replaces every whole value and every encoding of
-//! it. The second replaces what is left of a value that was cut short: a
-//! start of a value, or of one of its encodings, at least
-//! [`MIN_FRAGMENT_LEN`] bytes and a quarter of it long, that stops where
-//! the text stops looking like a token (an ellipsis, a quote, a space, the
-//! end of the output). A traceback or a log line that shows only the first
-//! part of a token is caught that way. Only starts are: a value's last part
-//! on its own, or a piece from its middle, still gets through.
+//! it. The second replaces what is left of a value that was cut short.
+//! Each form of a value has an anchor: the start of the form that spells
+//! its first quarter, and at least [`MIN_FRAGMENT_LEN`] bytes of it. Where
+//! an anchor appears, it is replaced together with the token text after it
+//! (up to a space, a quote, a control character or the like, and never
+//! further than the whole form would reach). A traceback or a log line
+//! that shows only the first part of a token is caught that way.
+//!
+//! What is replaced depends only on the anchors and on the text, never on
+//! whether the bytes after an anchor go on like the value. Otherwise the
+//! output would tell an agent whether a guessed next character is right,
+//! and it could read a value whose start is public (a URL, a JWT header)
+//! one character at a time. So text that only shares an anchor with a
+//! value is replaced too. Only starts are caught: a value's last part on
+//! its own, or a piece from its middle, still gets through.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind, Input, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use base64::Engine;
 use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -24,11 +32,39 @@ use crate::crypto::fill_random;
 /// match ordinary text.
 pub const MIN_SECRET_LEN: usize = 8;
 
-/// The shortest start of a value, in bytes, that is scrubbed on its own
-/// when the rest of the value is missing. Each form of a value also needs a
-/// quarter of its length shown, so a long value, such as a private key,
-/// is not caught by its first line, which other keys share.
+/// The shortest start of a value, in bytes of the value, that is scrubbed
+/// on its own when the rest of the value is missing. A value also needs a
+/// quarter of its length shown, so a long value, such as a private key, is
+/// not caught by its first line, which other keys share. A value no longer
+/// than this is caught only whole.
 pub const MIN_FRAGMENT_LEN: usize = 12;
+
+/// Bytes that end the token text after an anchor: ASCII whitespace and
+/// control characters, quotes, backticks, angle brackets, and any
+/// character beyond ASCII (an ellipsis, say). A byte that the value's form
+/// itself holds does not, so a passphrase or a private key cut short is
+/// replaced across its spaces and line breaks; and when the form holds any
+/// character beyond ASCII, none of them do. Either way a span ends where a
+/// character starts.
+const STOPS: [u64; 4] = {
+    let mut set = [0u64; 4];
+    let mut byte = 0;
+    while byte < 256 {
+        let b = byte as u8;
+        if b < 0x20 || b >= 0x7F || matches!(b, b' ' | b'"' | b'\'' | b'`' | b'<' | b'>') {
+            set[byte / 64] |= 1 << (byte % 64);
+        }
+        byte += 1;
+    }
+    set
+};
+
+/// A set of bytes, one bit each.
+type ByteSet = [u64; 4];
+
+fn has(set: &ByteSet, byte: u8) -> bool {
+    set[usize::from(byte) / 64] >> (byte % 64) & 1 == 1
+}
 
 /// `encodeURIComponent`-style: leaves `-_.~` alone.
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -84,20 +120,144 @@ struct Patterns {
     base: u64,
 }
 
-/// The second pass. Each pattern is an anchor: the first
-/// [`MIN_FRAGMENT_LEN`] bytes of one or more forms of values (ASCII case
-/// aside, they start alike). Where one matches, the text is compared with
-/// the rest of each of those forms, so a form that starts like another is
-/// never passed over. Anchors all have the same length, so at most one
-/// matches at a place.
+/// The second pass. Its patterns are anchors (see the module docs), found
+/// overlapping, so an anchor that starts inside another is not missed.
 struct Fragments {
     anchors: Patterns,
-    /// `forms[i]`: for anchor `i`, the forms it starts, as indexes into
-    /// `variants`.
-    forms: Vec<Vec<usize>>,
-    /// A form, and the index into `labels` of what replaces it.
-    variants: Vec<(Vec<u8>, usize)>,
+    /// `ends[i]`: how far a span from anchor `i` may reach and what
+    /// replaces it.
+    ends: Vec<AnchorEnd>,
+    /// The sets of stop bytes anchors use, so each anchor keeps an index.
+    stop_sets: Vec<ByteSet>,
     labels: Vec<Vec<u8>>,
+}
+
+struct AnchorEnd {
+    /// The longest form that starts with this anchor (ASCII case aside):
+    /// a span from it reaches no further than that from its start.
+    cap: usize,
+    /// The index into `labels` of what replaces it: the first value's, when
+    /// forms of several values start alike.
+    label: usize,
+    /// The index into `stop_sets` of the bytes that end its span: `STOPS`,
+    /// less every byte those forms hold.
+    stops: usize,
+}
+
+/// A span that has started but not ended: the input ran out before it
+/// met a stop byte or its cap.
+#[derive(Clone, Debug)]
+struct Run {
+    stops: ByteSet,
+    /// Where its cap falls.
+    limit: usize,
+}
+
+/// One stretch of text the second pass replaces: overlapping spans, merged.
+struct Span {
+    start: usize,
+    label: usize,
+    /// Its label has gone out already (`Open`).
+    open: bool,
+    /// Where it ends, as far as the spans that have ended go.
+    covered: usize,
+    /// Spans in it that have not ended yet.
+    runs: Vec<Run>,
+}
+
+impl Span {
+    /// Where a span starting further on no longer joins it.
+    fn reach(&self) -> usize {
+        if self.runs.is_empty() {
+            self.covered
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn join(mut self, other: Span) -> Span {
+        if other.open || (!self.open && (other.start, other.label) < (self.start, self.label)) {
+            self.label = other.label;
+        }
+        self.open |= other.open;
+        self.start = self.start.min(other.start);
+        self.covered = self.covered.max(other.covered);
+        for run in other.runs {
+            match self.runs.iter_mut().find(|r| r.stops == run.stops) {
+                Some(r) => r.limit = r.limit.max(run.limit),
+                None => self.runs.push(run),
+            }
+        }
+        self
+    }
+}
+
+/// Adds `span` to `spans`, which are in order and apart, joining it with
+/// those it overlaps. Spans are found in the order they end, which is
+/// nearly the order they start, so this looks only at the last few.
+fn insert(spans: &mut Vec<Span>, mut span: Span) {
+    let mut at = spans.len();
+    while at > 0 && spans[at - 1].reach() > span.start {
+        at -= 1;
+    }
+    while at < spans.len() && spans[at].start < span.reach() {
+        span = spans.remove(at).join(span);
+    }
+    spans.insert(at, span);
+}
+
+/// Finds where the token text after an anchor stops, for each set of stop
+/// bytes. Anchors are found in the order they end, so each set's answer
+/// usually holds for the next one, and the scan stays linear.
+struct Stops<'a> {
+    input: &'a [u8],
+    labels: &'a [Range<usize>],
+    /// Per stop set: the first stop at or after `.0` is at `.1`.
+    known: Vec<(usize, usize)>,
+}
+
+impl<'a> Stops<'a> {
+    fn new(input: &'a [u8], labels: &'a [Range<usize>], sets: usize) -> Self {
+        Self {
+            input,
+            labels,
+            known: vec![(usize::MAX, 0); sets],
+        }
+    }
+
+    /// The first stop at or after `from` (`input.len()` when none is). A
+    /// label the first pass put in is a stop where it starts.
+    fn first(&mut self, set: &ByteSet, index: Option<usize>, from: usize) -> usize {
+        if let Some((known_from, at)) = index.map(|i| self.known[i])
+            && known_from <= from
+            && from <= at
+        {
+            return at;
+        }
+        let mut at = from;
+        while at < self.input.len()
+            && !has(set, self.input[at])
+            && self.labels.binary_search_by_key(&at, |l| l.start).is_err()
+        {
+            at += 1;
+        }
+        if let Some(i) = index {
+            self.known[i] = (from, at);
+        }
+        at
+    }
+}
+
+/// A span whose label has gone out but which goes on into bytes a stream
+/// has not seen yet. Offsets are in the bytes it held back.
+#[derive(Clone, Debug, Default)]
+struct Open {
+    /// The bytes up to here are in it.
+    covered: usize,
+    /// Its spans that have not ended: the bytes before `from` are known not
+    /// to stop them.
+    runs: Vec<Run>,
+    from: usize,
 }
 
 /// The prime the prefix hash works modulo: 2^61 - 1.
@@ -137,17 +297,26 @@ fn random_base() -> u64 {
     (u64::from_le_bytes(bytes) % (MODULUS - 512)) + 256
 }
 
-/// The most `cost` all of a vault's values may add up to. The scrubber
-/// takes about 52 bytes of memory and 0.2 microseconds to build per unit,
-/// so this keeps it near 110 MB and half a second at worst. Ordinary
-/// tokens cost about 8 per byte, so this is about 256 KiB of them; values
-/// full of punctuation, whose percent-encodings are long, cost about 55.
+/// The most `cost` all of a vault's values may add up to. Ordinary tokens
+/// cost about 8 per byte, so this is about 256 KiB of them; values full of
+/// punctuation, whose percent-encodings are long, cost about 55.
 ///
 /// The second pass's anchors are not counted, so that a vault that fit
-/// before still does: they are 12 bytes for each form of a value. At the
-/// limit they add about a quarter to the memory and build time for a vault
-/// of 32-character tokens, two thirds for one made only of 13-character
-/// tokens (the worst case), and next to nothing for long values.
+/// before still does, but they cost memory and build time, most for short
+/// tokens, whose anchors are nearly the whole value. Measured at the limit
+/// (release build, Linux), the memory a scrubber holds once built:
+///
+/// | Vault | First pass only | With anchors |
+/// |---|---|---|
+/// | 13-character tokens (the worst case) | 74 MB | 152 MB |
+/// | 32-character tokens | 75 MB | 113 MB |
+/// | 40-character tokens | 70 MB | 103 MB |
+/// | 4 KB values | 66 MB | 79 MB |
+///
+/// The peak while building rises less, from 139 MB to 159 MB at worst.
+/// Building a vault of 13-character tokens takes about twice as long, 2 to
+/// 3 seconds rather than 1 to 2 on a busy machine. Real vaults are far
+/// below the limit.
 pub const MAX_TOTAL_COST: usize = 2 * 1024 * 1024;
 
 /// What scrubbing `value` costs: the bytes of every encoding of it the
@@ -160,17 +329,25 @@ pub fn cost(value: &str) -> usize {
     variants(value).iter().map(Vec::len).sum()
 }
 
-/// How long a start of `form` must be to be scrubbed on its own.
-fn fragment_len(form: &[u8]) -> usize {
-    MIN_FRAGMENT_LEN.max(form.len().div_ceil(4))
+/// How many bytes of `value` an anchor spells: a quarter of it, at least
+/// [`MIN_FRAGMENT_LEN`], to the end of a character. `None` when that is
+/// the whole value, which only the first pass catches.
+fn anchor_len(value: &str) -> Option<usize> {
+    let mut len = MIN_FRAGMENT_LEN.max(value.len().div_ceil(4));
+    while len < value.len() && !value.is_char_boundary(len) {
+        len += 1;
+    }
+    (len < value.len()).then_some(len)
 }
 
 impl Patterns {
-    fn new(patterns: &[Vec<u8>]) -> Self {
+    /// Without `hold`, it keeps no prefixes, and `held_from` must not be
+    /// used on it.
+    fn new(patterns: &[Vec<u8>], kind: MatchKind, hold: bool) -> Self {
         let max_pattern_len = patterns.iter().map(Vec::len).max().unwrap_or(0);
         let base = random_base();
         let mut prefixes = HashSet::new();
-        for pattern in patterns {
+        for pattern in patterns.iter().filter(|_| hold) {
             let mut hash = 0;
             for (len, &byte) in pattern.iter().enumerate().take(pattern.len() - 1) {
                 hash = add_mod(mul_mod(hash, base), digit(byte));
@@ -179,7 +356,7 @@ impl Patterns {
         }
         let matcher = (!patterns.is_empty()).then(|| {
             AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
+                .match_kind(kind)
                 // A DFA took seconds to build for a long value of one
                 // repeated letter, under the daemon's lock; the contiguous
                 // NFA takes milliseconds and is quick enough for output.
@@ -202,7 +379,14 @@ impl Patterns {
     /// longest suffix of `pending` that is a proper prefix of a pattern, or
     /// `pending.len()` when none is.
     fn held_from(&self, pending: &[u8]) -> usize {
-        let longest = self.max_pattern_len.saturating_sub(1).min(pending.len());
+        self.held_within(pending, self.max_pattern_len)
+    }
+
+    /// Like `held_from`, for patterns no longer than `max_len` whose
+    /// proper prefixes are all proper prefixes of these patterns: it holds
+    /// back at least as much as they need, and perhaps more.
+    fn held_within(&self, pending: &[u8], max_len: usize) -> usize {
+        let longest = max_len.saturating_sub(1).min(pending.len());
         let tail = &pending[pending.len() - longest..];
         // The suffixes' hashes, shortest first: each adds one byte in front,
         // at the next power of the base. Linear in the tail.
@@ -226,185 +410,213 @@ impl Patterns {
     }
 }
 
-/// What the second pass makes of one anchor match.
-enum Fragment {
-    /// The bytes up to `end` are what is left of a value: replace them.
-    Cut { end: usize, label: usize },
-    /// The text goes on like a token, or is not a start of a value.
-    No,
-    /// More input could change the answer.
-    Undecided,
-}
-
 impl Fragments {
-    fn new(all: Vec<(Vec<u8>, usize)>, labels: Vec<Vec<u8>>) -> Self {
+    /// `all` holds each form of each value, with its anchor's length and
+    /// the index into `labels` of what replaces it.
+    fn new(all: Vec<(Vec<u8>, usize, usize)>, labels: Vec<Vec<u8>>) -> Self {
         let mut by_anchor: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut anchors = Vec::new();
-        let mut forms: Vec<Vec<usize>> = Vec::new();
-        // Only forms long enough to be cut short and still shown in part.
-        let variants: Vec<_> = all
-            .into_iter()
-            .filter(|(form, _)| form.len() > fragment_len(form))
-            .collect();
-        for (index, (form, _)) in variants.iter().enumerate() {
-            let anchor = form[..MIN_FRAGMENT_LEN].to_ascii_lowercase();
+        // Per anchor: its cap, label, and every byte its forms hold.
+        let mut found: Vec<(usize, usize, ByteSet)> = Vec::new();
+        for (form, anchor_len, label) in all {
+            let anchor = form[..anchor_len].to_ascii_lowercase();
             let id = *by_anchor.entry(anchor.clone()).or_insert_with(|| {
                 anchors.push(anchor);
-                forms.push(Vec::new());
-                forms.len() - 1
+                found.push((0, label, [0; 4]));
+                found.len() - 1
             });
-            forms[id].push(index);
+            let (cap, first, bytes) = &mut found[id];
+            *cap = (*cap).max(form.len());
+            *first = (*first).min(label);
+            for &b in &form {
+                bytes[usize::from(b) / 64] |= 1 << (b % 64);
+            }
+            if !form.is_ascii() {
+                // Every byte beyond ASCII, so a span never stops inside a
+                // character.
+                bytes[2] = u64::MAX;
+                bytes[3] = u64::MAX;
+            }
         }
+        let mut stop_sets: Vec<ByteSet> = Vec::new();
+        let ends = found
+            .into_iter()
+            .map(|(cap, label, bytes)| {
+                let set: ByteSet = std::array::from_fn(|i| STOPS[i] & !bytes[i]);
+                let stops = match stop_sets.iter().position(|s| *s == set) {
+                    Some(i) => i,
+                    None => {
+                        stop_sets.push(set);
+                        stop_sets.len() - 1
+                    }
+                };
+                AnchorEnd { cap, label, stops }
+            })
+            .collect();
         Self {
-            anchors: Patterns::new(&anchors),
-            forms,
-            variants,
+            // An anchor is the start of a form the first pass looks for, so
+            // a stream holds back for it with the first pass's prefixes
+            // (`held_within`), and its own would only cost memory.
+            anchors: Patterns::new(&anchors, MatchKind::Standard, false),
+            ends,
+            stop_sets,
             labels,
         }
     }
 
-    /// Decides the anchor match `anchor` at `start` in `input`. A value's
-    /// start does not run on past `limit`, where a label the first pass put
-    /// in begins (`input.len()` when none follows); labels start with `[`,
-    /// so the text stops looking like a token there. With `eof`, nothing
-    /// comes after `input`.
-    fn decide(
-        &self,
-        input: &[u8],
-        start: usize,
+    /// Ends a span from `from`, or records it in `span.runs` when the input
+    /// runs out first and more could follow.
+    fn settle(
+        stops: &mut Stops,
+        span: &mut Span,
+        set: &ByteSet,
+        index: Option<usize>,
+        from: usize,
         limit: usize,
-        anchor: usize,
         eof: bool,
-    ) -> Fragment {
-        let mut best: Option<(usize, usize)> = None;
-        for &index in &self.forms[anchor] {
-            let (form, label) = &self.variants[index];
-            let mut len = 0;
-            while len < form.len()
-                && start + len < limit
-                && input[start + len].eq_ignore_ascii_case(&form[len])
-            {
-                len += 1;
+    ) {
+        let input = stops.input;
+        let stop = stops.first(set, index, from);
+        let end = if stop < input.len() && stop <= limit {
+            stop
+        } else if limit < input.len() {
+            // The cap: never inside a character.
+            let mut end = limit;
+            while end > 0 && is_continuation(input[end]) {
+                end -= 1;
             }
-            if len == form.len() {
-                // The whole form: the first pass leaves none, but if one
-                // is here it goes whatever follows.
-                best = Some((start + len, *label));
-                break;
-            }
-            if start + len == input.len() && !eof {
-                return Fragment::Undecided;
-            }
-            // Never cut inside a character: back up to where one starts.
-            while len > 0 && is_continuation(form[len]) {
-                len -= 1;
-            }
-            if len < fragment_len(form) {
-                continue;
-            }
-            match ends_token(input, start + len, eof) {
-                None => return Fragment::Undecided,
-                Some(false) => continue,
-                Some(true) => {}
-            }
-            if best.is_none_or(|(end, _)| start + len > end) {
-                best = Some((start + len, *label));
-            }
-        }
-        match best {
-            Some((end, label)) => Fragment::Cut { end, label },
-            None => Fragment::No,
-        }
+            end
+        } else if eof {
+            input.len()
+        } else {
+            // The cap may fall in bytes still to come, or inside a
+            // character they finish.
+            span.runs.push(Run { stops: *set, limit });
+            return;
+        };
+        span.covered = span.covered.max(end);
     }
 
     /// Replaces what is left of values cut short in `input`, deciding only
-    /// what can be decided: up to `cut`, and with `eof` everything. `labels`
-    /// are where the first pass put labels in `input`, in order; they are
-    /// left as they are. Returns the output and how many bytes of `input` it
-    /// accounts for.
+    /// what can be decided: before `hold`, where a tail that could still
+    /// grow into an anchor starts, and with `eof` everything. `labels` are
+    /// where the first pass put labels in `input`, in order; they are left
+    /// as they are. `open` is a span a stream has already put a label out
+    /// for. Returns the output, how many bytes of `input` it accounts for,
+    /// and a span still open after them.
     fn scan(
         &self,
         input: &[u8],
         labels: &[Range<usize>],
-        cut: usize,
+        hold: usize,
         eof: bool,
-    ) -> (Vec<u8>, usize) {
-        let Some(ac) = &self.anchors.matcher else {
-            return (input[..cut].to_vec(), cut);
-        };
-        let mut out = Vec::new();
-        let mut last = 0;
-        let mut from = 0;
-        let mut next_label = 0;
-        while from < input.len() {
-            let Some(m) = ac.find(Input::new(input).span(from..input.len())) else {
-                break;
+        open: Option<Open>,
+    ) -> (Vec<u8>, usize, Option<Open>) {
+        let len = input.len();
+        let mut stops = Stops::new(input, labels, self.stop_sets.len());
+        let mut spans: Vec<Span> = Vec::new();
+        if let Some(open) = open {
+            let mut span = Span {
+                start: 0,
+                label: 0,
+                open: true,
+                covered: open.covered.min(len),
+                runs: Vec::new(),
             };
-            if m.start() >= cut {
-                break;
+            for run in &open.runs {
+                Self::settle(
+                    &mut stops,
+                    &mut span,
+                    &run.stops,
+                    None,
+                    open.from.min(len),
+                    run.limit,
+                    eof,
+                );
             }
-            while labels.get(next_label).is_some_and(|l| l.end <= m.start()) {
-                next_label += 1;
-            }
-            let limit = match labels.get(next_label) {
+            spans.push(span);
+        }
+        if let Some(ac) = &self.anchors.matcher {
+            for m in ac.find_overlapping_iter(input) {
                 // A label is not a start of a value, even when a value
                 // starts like one.
-                Some(label) if label.start <= m.start() => {
-                    from = label.end;
+                let next = labels.partition_point(|l| l.end <= m.start());
+                if labels.get(next).is_some_and(|l| l.start < m.end()) {
                     continue;
                 }
-                Some(label) => label.start,
-                None => input.len(),
-            };
-            match self.decide(input, m.start(), limit, m.pattern().as_usize(), eof) {
-                Fragment::Cut { end, label } => {
-                    out.extend_from_slice(&input[last..m.start()]);
-                    out.extend_from_slice(&self.labels[label]);
-                    last = end;
-                    from = end;
-                }
-                // A rejected anchor must not hide a match that starts
-                // inside it.
-                Fragment::No => from = m.start() + 1,
-                Fragment::Undecided => {
-                    out.extend_from_slice(&input[last..m.start()]);
-                    return (out, m.start());
-                }
+                let end = &self.ends[m.pattern().as_usize()];
+                let mut span = Span {
+                    start: m.start(),
+                    label: end.label,
+                    open: false,
+                    covered: m.end(),
+                    runs: Vec::new(),
+                };
+                Self::settle(
+                    &mut stops,
+                    &mut span,
+                    &self.stop_sets[end.stops],
+                    Some(end.stops),
+                    m.end(),
+                    m.start() + end.cap,
+                    eof,
+                );
+                insert(&mut spans, span);
             }
         }
-        let emit_to = cut.max(last);
-        out.extend_from_slice(&input[last..emit_to]);
-        (out, emit_to)
+
+        let mut out = Vec::new();
+        let mut last = 0;
+        for span in spans {
+            if span.runs.is_empty() && span.covered <= hold {
+                // Done: nothing still to come can reach into it.
+                if !span.open {
+                    out.extend_from_slice(&input[last..span.start]);
+                    out.extend_from_slice(&self.labels[span.label]);
+                }
+                last = span.covered;
+                continue;
+            }
+            if !span.open && span.start >= hold {
+                // It may still grow from bytes before its start.
+                break;
+            }
+            // It started before anything still to come, so its label is
+            // settled: put that out now and keep only what is needed to
+            // see where it ends. A stream holds back no more than a cap
+            // that way, however far overlapping spans go.
+            if !span.open {
+                out.extend_from_slice(&input[last..span.start]);
+                out.extend_from_slice(&self.labels[span.label]);
+            }
+            let keep = if span.runs.is_empty() {
+                hold
+            } else {
+                // Undecided caps can back up to a character's start.
+                hold.min(span.start.max(len.saturating_sub(3)))
+            };
+            let open = Open {
+                covered: span.covered.saturating_sub(keep),
+                runs: span
+                    .runs
+                    .into_iter()
+                    .map(|run| Run {
+                        stops: run.stops,
+                        limit: run.limit - keep,
+                    })
+                    .collect(),
+                from: len - keep,
+            };
+            return (out, keep, Some(open));
+        }
+        let used = hold.max(last);
+        out.extend_from_slice(&input[last..used]);
+        (out, used, None)
     }
 }
 
 fn is_continuation(byte: u8) -> bool {
     byte & 0xC0 == 0x80
-}
-
-/// Whether the text at `at` stops looking like a token, so that what comes
-/// before can be a value cut short: the end of the text, or a character
-/// that is not a letter or digit. `None` while that character has not
-/// fully arrived.
-fn ends_token(input: &[u8], at: usize, eof: bool) -> Option<bool> {
-    let Some(&first) = input.get(at) else {
-        return eof.then_some(true);
-    };
-    let width = match first {
-        0x00..=0x7F => return Some(!first.is_ascii_alphanumeric()),
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => return Some(true),
-    };
-    let Some(bytes) = input.get(at..at + width) else {
-        // Cut off by the end of the text, so not a letter in it.
-        return eof.then_some(true);
-    };
-    Some(match std::str::from_utf8(bytes) {
-        Ok(s) => !s.chars().all(char::is_alphanumeric),
-        Err(_) => true,
-    })
 }
 
 impl Scrubber {
@@ -421,13 +633,15 @@ impl Scrubber {
             let replacement = format!("[kv:{handle}]").into_bytes();
             labels.push(replacement.clone());
             for pattern in variants(value) {
-                forms.push((pattern.clone(), labels.len() - 1));
                 patterns.push(pattern);
                 replacements.push(replacement.clone());
             }
+            for (form, anchor) in anchored_variants(value) {
+                forms.push((form, anchor, labels.len() - 1));
+            }
         }
         Self {
-            whole: Patterns::new(&patterns),
+            whole: Patterns::new(&patterns, MatchKind::LeftmostLongest, true),
             replacements,
             fragments: Fragments::new(forms, labels),
         }
@@ -444,7 +658,9 @@ impl Scrubber {
         let mut whole = Vec::new();
         let mut labels = Vec::new();
         self.replace_whole(ac, input, input.len(), &mut whole, &mut labels);
-        self.fragments.scan(&whole, &labels, whole.len(), true).0
+        self.fragments
+            .scan(&whole, &labels, whole.len(), true, None)
+            .0
     }
 
     /// The first pass over `input`, for the matches that start before
@@ -505,6 +721,9 @@ pub struct Pending {
     /// Where the first pass put labels in `scrubbed`, in order. The start
     /// of one may already have gone out.
     labels: Vec<Range<usize>>,
+    /// A span of the second pass whose label has gone out, running on into
+    /// `scrubbed`.
+    open: Option<Open>,
 }
 
 /// Scrubs output that arrives in chunks. Holds back only a tail that could
@@ -524,6 +743,10 @@ impl StreamScrubber<'_> {
         let Some(ac) = &scrubber.whole.matcher else {
             let mut out = std::mem::take(&mut held.scrubbed);
             held.labels.clear();
+            // What an open span covers is replaced already.
+            if let Some(open) = held.open.take() {
+                out.drain(..open.covered.min(out.len()));
+            }
             out.append(&mut held.raw);
             out.extend_from_slice(chunk);
             return out;
@@ -537,8 +760,12 @@ impl StreamScrubber<'_> {
         held.raw.drain(..used);
 
         let fragments = &scrubber.fragments;
-        let cut = fragments.anchors.held_from(&held.scrubbed);
-        let (out, used) = fragments.scan(&held.scrubbed, &held.labels, cut, false);
+        let hold = scrubber
+            .whole
+            .held_within(&held.scrubbed, fragments.anchors.max_pattern_len);
+        let (out, used, open) =
+            fragments.scan(&held.scrubbed, &held.labels, hold, false, held.open.take());
+        held.open = open;
         held.scrubbed.drain(..used);
         held.labels.retain_mut(|label| {
             if label.end <= used {
@@ -555,6 +782,9 @@ impl StreamScrubber<'_> {
         let scrubber = self.scrubber;
         let mut held = self.pending;
         let Some(ac) = &scrubber.whole.matcher else {
+            if let Some(open) = held.open.take() {
+                held.scrubbed.drain(..open.covered.min(held.scrubbed.len()));
+            }
             held.scrubbed.append(&mut held.raw);
             return held.scrubbed;
         };
@@ -568,7 +798,7 @@ impl StreamScrubber<'_> {
         let end = held.scrubbed.len();
         scrubber
             .fragments
-            .scan(&held.scrubbed, &held.labels, end, true)
+            .scan(&held.scrubbed, &held.labels, end, true, held.open)
             .0
     }
 
@@ -580,6 +810,22 @@ impl StreamScrubber<'_> {
 
 fn variants(value: &str) -> Vec<Vec<u8>> {
     let raw = value.as_bytes();
+    let mut out = text_variants(value);
+    for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+        for offset in 0..3 {
+            out.extend(base64_core(engine, raw, offset));
+        }
+    }
+    out.retain(|p| p.len() >= MIN_SECRET_LEN);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every form of `value` but base64, always the same number in the same
+/// order, so the forms of a value and of its start line up.
+fn text_variants(value: &str) -> Vec<Vec<u8>> {
+    let raw = value.as_bytes();
     let mut out = vec![
         raw.to_vec(),
         hex::encode(raw).into_bytes(),
@@ -587,12 +833,36 @@ fn variants(value: &str) -> Vec<Vec<u8>> {
     ];
     out.extend(percent_variants(raw).into_iter().map(String::into_bytes));
     out.extend(json_variants(value).into_iter().map(String::into_bytes));
+    out
+}
+
+/// The forms of `value` the second pass looks for, each with the length
+/// of its anchor: the start of the form that spells the value's first
+/// `anchor_len` bytes. None when the value is too short to be cut short.
+fn anchored_variants(value: &str) -> Vec<(Vec<u8>, usize)> {
+    let Some(len) = anchor_len(value) else {
+        return Vec::new();
+    };
+    let raw = value.as_bytes();
+    let mut out: Vec<(Vec<u8>, usize)> = text_variants(value)
+        .into_iter()
+        .zip(text_variants(&value[..len]))
+        .map(|(form, start)| {
+            debug_assert!(form.starts_with(&start));
+            (form, start.len())
+        })
+        .collect();
     for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
         for offset in 0..3 {
-            out.extend(base64_core(engine, raw, offset));
+            if let Some(form) = base64_core(engine, raw, offset) {
+                // The fewest characters that take in all of those bytes.
+                let first = (offset * 8).div_ceil(6);
+                let anchor = ((offset + len) * 8).div_ceil(6) - first;
+                out.push((form, anchor));
+            }
         }
     }
-    out.retain(|p| p.len() >= MIN_SECRET_LEN);
+    out.retain(|(form, anchor)| *anchor < form.len());
     out.sort();
     out.dedup();
     out
@@ -606,9 +876,9 @@ fn percent_variants(raw: &[u8]) -> Vec<String> {
         let upper = percent_encode(raw, set).to_string();
         let lower = lowercase_escapes(&upper);
         for form in [upper, lower] {
-            if form.contains("%20") {
-                out.push(form.replace("%20", "+"));
-            }
+            // Pushed even with no space, so a value and its start give the
+            // same list, form for form (`anchored_variants`).
+            out.push(form.replace("%20", "+"));
             out.push(form);
         }
     }
