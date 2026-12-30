@@ -515,7 +515,9 @@ fn a_passphrase_cut_short_is_replaced_across_its_spaces() {
 #[test]
 fn a_long_value_of_one_letter_scans_quickly() {
     // Overlapping anchors at every position: the scan must stay linear,
-    // and a stream must not hold the whole run back.
+    // and a stream must not hold the whole run back. Linear takes well
+    // under a second in a debug build, about one on a slow CI runner;
+    // comparing the whole form at each position took 14 to 24 seconds.
     let value = "a".repeat(4096);
     let s = Scrubber::new([("blob", value.as_str())]);
     let unit = format!("{}Z", "a".repeat(4095));
@@ -523,7 +525,7 @@ fn a_long_value_of_one_letter_scans_quickly() {
     let start = Instant::now();
     let out = s.scrub(input.as_bytes());
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
@@ -539,7 +541,7 @@ fn a_long_value_of_one_letter_scans_quickly() {
     }
     out.extend(stream.finish());
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
