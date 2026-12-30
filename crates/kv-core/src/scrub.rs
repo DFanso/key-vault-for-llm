@@ -60,9 +60,11 @@ const OTHER: usize = 4;
 /// `&`, `;` and `,`, which part query strings and connection strings.
 const LIST: usize = 8;
 /// Not a group: the value holds a backslash. A value that holds none also
-/// stops just before a backslash that comes right before one of its stop
-/// bytes, so a token in JSON written inside JSON (`\"token\":\"T\"`)
-/// leaves the escape of the closing quote alone.
+/// stops at the start of a run of backslashes that ends right before one
+/// of its stop bytes, within its cap, so a token in JSON written inside
+/// JSON (`\"token\":\"T\"`, `\\\"`, and so on) leaves the escapes of
+/// the closing quote alone, and so does a Windows path that ends in a
+/// backslash.
 const BACKSLASH: usize = 16;
 
 /// The group of stops `byte` is in, or 0.
@@ -256,40 +258,54 @@ fn insert(spans: &mut Vec<Span>, mut span: Span) {
 struct Stops<'a> {
     input: &'a [u8],
     /// Per kind of stops (`stops_of`): the first stop at or after `.0` is
-    /// at `.1`.
-    known: [(usize, usize); 32],
+    /// at `.1`, standing for the stop byte at `.2`.
+    known: [(usize, usize, usize); 32],
 }
 
 impl<'a> Stops<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
             input,
-            known: [(usize::MAX, 0); 32],
+            known: [(usize::MAX, 0, 0); 32],
         }
     }
 
-    /// The first stop of `kind` (`stops_of`) at or after `from`
-    /// (`input.len()` when none is). A backslash at the end of the input
-    /// is not one yet: what follows it decides.
-    fn first(&mut self, kind: usize, from: usize) -> usize {
-        let (known_from, at) = self.known[kind];
+    /// The first stop of `kind` (`stops_of`) at or after `from`, and the
+    /// stop byte it stands for. That is the same place, except for a run of
+    /// backslashes that ends right before a stop byte: the run's start, and
+    /// the byte after it. `input.len()` for both when there is none. A run
+    /// at the end of the input is not one yet: what follows it decides.
+    fn first(&mut self, kind: usize, from: usize) -> (usize, usize) {
+        let (known_from, at, byte) = self.known[kind];
         if known_from <= from && from <= at {
-            return at;
+            return (at, byte);
         }
         let input = self.input;
         let set = &STOP_SETS[kind & 15];
         let backslash = kind & BACKSLASH == 0;
         let mut at = from;
-        while at < input.len()
-            && !has(set, input[at])
-            && !(backslash
-                && input[at] == b'\\'
-                && input.get(at + 1).is_some_and(|&next| has(set, next)))
-        {
+        let found = loop {
+            let Some(&b) = input.get(at) else {
+                break (input.len(), input.len());
+            };
+            if has(set, b) {
+                break (at, at);
+            }
+            if backslash && b == b'\\' {
+                let after = input[at..]
+                    .iter()
+                    .position(|&b| b != b'\\')
+                    .map_or(input.len(), |run| at + run);
+                if input.get(after).is_some_and(|&b| has(set, b)) {
+                    break (at, after);
+                }
+                at = after;
+                continue;
+            }
             at += 1;
-        }
-        self.known[kind] = (from, at);
-        at
+        };
+        self.known[kind] = (from, found.0, found.1);
+        found
     }
 }
 
@@ -464,10 +480,11 @@ fn entry<'e>(
 /// runs out first and more could follow.
 fn settle(stops: &mut Stops, span: &mut Span, kind: usize, from: usize, limit: usize, eof: bool) {
     let input = stops.input;
-    // A backslash at the end that a byte still to come could make a stop
-    // is at the cap or past it, so it never moves an end the cap decides.
-    let stop = stops.first(kind, from);
-    let end = if stop < input.len() && stop <= limit {
+    // A run of backslashes counts only if the stop byte after it is within
+    // the cap, so one at the end, which bytes still to come could make a
+    // stop, never moves an end the cap decides.
+    let (stop, byte) = stops.first(kind, from);
+    let end = if byte < input.len() && byte <= limit {
         stop
     } else if limit <= input.len() {
         // The cap: never inside a character. A character is at most four
@@ -670,12 +687,22 @@ impl Scrubber {
                 out.extend_from_slice(&input[last..span.start]);
                 out.extend_from_slice(&self.labels[span.label]);
             }
+            // A run of backslashes at the end may yet be a stop, once the
+            // byte after it comes, and a stop there is at its start. It
+            // lies within an undecided cap, so this holds back no more.
+            let run = input.iter().rev().take_while(|&&b| b == b'\\').count();
+            let tail = (len - run).max(span.start);
             let keep = if span.runs.is_empty() {
                 hold
             } else {
                 // An undecided cap lies in the last two bytes or beyond,
                 // and only bytes from it on decide where it ends.
-                hold.min(span.start.max(len.saturating_sub(3)))
+                hold.min(span.start.max(len.saturating_sub(3))).min(tail)
+            };
+            let from = if span.runs.is_empty() {
+                len - keep
+            } else {
+                tail - keep
             };
             let open = Open {
                 covered: span.covered.saturating_sub(keep),
@@ -687,9 +714,7 @@ impl Scrubber {
                         limit: run.limit - keep,
                     })
                     .collect(),
-                // A backslash at the end may yet be a stop, once the byte
-                // after it comes.
-                from: len - keep - usize::from(input.last() == Some(&b'\\')),
+                from,
             };
             return (out, keep, Some(open));
         }
@@ -707,6 +732,14 @@ pub struct Pending {
     open: Option<Open>,
 }
 
+impl Pending {
+    /// A span whose label has gone out has not ended yet, so even a
+    /// scrubber without secrets has to find where it does.
+    fn has_open_runs(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| !open.runs.is_empty())
+    }
+}
+
 /// Scrubs output that arrives in chunks. Holds back only a tail that could
 /// still grow into a pattern, or that decides where a span ends, so a
 /// secret split across chunks is caught and everything else goes out at
@@ -721,7 +754,7 @@ impl StreamScrubber<'_> {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let scrubber = self.scrubber;
         let pending = &mut self.pending;
-        if scrubber.is_empty() {
+        if scrubber.is_empty() && !pending.has_open_runs() {
             let mut out = std::mem::take(&mut pending.held);
             // What an open span covers is replaced already.
             if let Some(open) = pending.open.take() {
@@ -741,7 +774,7 @@ impl StreamScrubber<'_> {
     pub fn finish(self) -> Vec<u8> {
         let scrubber = self.scrubber;
         let mut pending = self.pending;
-        if scrubber.is_empty() {
+        if scrubber.is_empty() && !pending.has_open_runs() {
             if let Some(open) = pending.open.take() {
                 pending.held.drain(..open.covered.min(pending.held.len()));
             }

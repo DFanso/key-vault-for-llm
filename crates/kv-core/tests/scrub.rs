@@ -703,6 +703,92 @@ fn a_backslash_before_a_stop_ends_the_span_of_a_value_without_one() {
     assert_eq!(scrub(&s, "abcdefghijklQQ\\\"x"), "[kv:h]\"x");
 }
 
+/// Scrubs `input` one-shot, and checks that a stream resumed at every cut
+/// gives the same.
+fn one_shot_and_streamed(s: &Scrubber, input: &[u8]) -> Vec<u8> {
+    let out = s.scrub(input);
+    for cut in 0..=input.len() {
+        let mut stream = s.stream();
+        let mut streamed = stream.push(&input[..cut]);
+        let mut stream = s.resume(stream.into_pending());
+        streamed.extend(stream.push(&input[cut..]));
+        streamed.extend(stream.finish());
+        assert_eq!(streamed, out, "{input:?} cut at {cut}");
+    }
+    out
+}
+
+#[test]
+fn a_run_of_backslashes_before_a_stop_is_left_whole() {
+    let s = Scrubber::new([("tok", KEY)]);
+    // A Windows path that ends in a backslash, in JSON: two backslashes,
+    // then the closing quote.
+    let input = format!(r#"{{"path":"C:\\keys\\{KEY}\\","n":1}}"#);
+    let out = String::from_utf8(one_shot_and_streamed(&s, input.as_bytes())).unwrap();
+    assert_eq!(out, r#"{"path":"C:\\keys\\[kv:tok]\\","n":1}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["path"], r"C:\keys\[kv:tok]\");
+    assert_eq!(parsed["n"], 1);
+
+    // The same in a JSON-RPC frame's text.
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": format!(r"dir C:\keys\{KEY}\")}]},
+    })
+    .to_string();
+    let input = format!("{frame}\n{{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{{}}}}\n");
+    let out = String::from_utf8(one_shot_and_streamed(&s, input.as_bytes())).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(
+        parsed["result"]["content"][0]["text"],
+        r"dir C:\keys\[kv:tok]\"
+    );
+    assert_eq!(lines[1], r#"{"jsonrpc":"2.0","id":8,"result":{}}"#);
+
+    // Three levels of JSON in JSON: three backslashes, then the quote.
+    let one = serde_json::json!({"token": KEY, "ok": true}).to_string();
+    let two = serde_json::json!({"text": one}).to_string();
+    let three = serde_json::json!({"text": two}).to_string();
+    assert!(three.contains(&format!(r#"{KEY}\\\""#)));
+    let out = String::from_utf8(one_shot_and_streamed(&s, three.as_bytes())).unwrap();
+    let three: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let two: serde_json::Value = serde_json::from_str(three["text"].as_str().unwrap()).unwrap();
+    let one: serde_json::Value = serde_json::from_str(two["text"].as_str().unwrap()).unwrap();
+    assert_eq!(one["token"], "[kv:tok]");
+    assert_eq!(one["ok"], true);
+
+    // A run before anything but a stop byte is token text.
+    assert_eq!(scrub(&s, &format!(r"{KEY}\\\x y")), "[kv:tok] y");
+}
+
+#[test]
+fn resuming_onto_another_scrubber_while_a_span_is_open_ends_it_the_same() {
+    // Once the anchor is seen, the label is out, and a scrubber the stream
+    // moves to still ends the span where this one would, whether it has
+    // no secrets or other ones.
+    const TOKEN: &str = "abcdefghijkl0123456789ABCDEFGHIJ";
+    let s = Scrubber::new([("tok", TOKEN)]);
+    let input = format!("x {TOKEN} y");
+    let out = s.scrub(input.as_bytes());
+    assert_eq!(out, b"x [kv:tok] y");
+    let anchor_seen = 2 + 12;
+    for next in [
+        Scrubber::new([]),
+        Scrubber::new([("other", "zyxwvutsrqponmlk-other-value")]),
+    ] {
+        for cut in anchor_seen..=input.len() {
+            let mut stream = s.stream();
+            let mut streamed = stream.push(&input.as_bytes()[..cut]);
+            let mut stream = next.resume(stream.into_pending());
+            streamed.extend(stream.push(&input.as_bytes()[cut..]));
+            streamed.extend(stream.finish());
+            assert_eq!(streamed, out, "cut at {cut}");
+        }
+    }
+}
+
 /// A made-up password with a space and an `&`, built here so that it
 /// does not look like a real one.
 fn spaced_password() -> String {
@@ -1459,50 +1545,117 @@ fn an_emoji_is_caught_as_a_json_surrogate_pair() {
     }
 }
 
-/// Characters for vault values: plain ones, a byte of every stop group, a
-/// backslash, and characters beyond ASCII.
-const VAULT_CHARS: &[char] = &[
-    'a', 'b', 'k', 'Z', 'Q', '0', '7', '-', '_', '/', '.', '+', '=', ':', '%', '@', ' ', '"', '\'',
-    '\n', '\r', '\t', '&', ';', ',', '\\', '<', '`', 'é', '秘', '🔑',
+/// Characters for vault values: plain ones, then by the group of stops
+/// they fall in, in the order of `stops_of`'s bits, the last being a
+/// backslash.
+const PLAIN: &[char] = &[
+    'a', 'b', 'k', 'Z', 'Q', '0', '7', '-', '_', '/', '.', '+', '=', ':', '%', '@',
+];
+const GROUPS: [&[char]; 5] = [
+    &['"'],
+    &['\n', '\r'],
+    &[
+        ' ', '\'', '`', '<', '>', '\t', '\u{1}', 'é', '秘', '🔑', '…',
+    ],
+    &['&', ';', ','],
+    &['\\'],
 ];
 
 /// What can follow a piece of a form in the cross-vault test.
 const AFTER: &[&str] = &[
-    "", " ", "QQQQ", "\n", "\"", "\\\"", "\\", "…", ";x=1", "&p=2", ",",
+    "", " ", "QQQQ", "\n", "\"", "\\\"", "\\\\\"", "\\", "…", ";x=1", "&p=2", ",",
 ];
 
 fn vault_value() -> impl Strategy<Value = String> {
-    prop::collection::vec(prop::sample::select(VAULT_CHARS), 8..40)
+    let chars: Vec<char> = PLAIN
+        .iter()
+        .chain(GROUPS.iter().flat_map(|g| g.iter()))
+        .copied()
+        .collect();
+    prop::collection::vec(prop::sample::select(chars), 8..200)
         .prop_map(|chars| chars.into_iter().collect())
 }
 
-/// `value` with its anchor kept and the rest of its characters shuffled.
-/// A value of 12 bytes or less, which is matched whole, is kept as it is.
-fn shuffle_rest(value: &str, mut seed: u64) -> String {
+/// Which of `GROUPS` `text` holds a character of.
+fn groups_of(text: &str) -> [bool; 5] {
+    let mut held = [false; 5];
+    for c in text.chars() {
+        for (i, group) in GROUPS.iter().enumerate() {
+            held[i] |= group.contains(&c);
+        }
+    }
+    held
+}
+
+/// How many bytes of `value` its anchor spells; all of it for a value of
+/// 12 bytes or less, which is matched whole.
+fn anchor_bytes(value: &str) -> usize {
     if value.len() <= scrub::MIN_FRAGMENT_LEN {
-        return value.to_owned();
+        return value.len();
     }
     let mut m = scrub::MIN_FRAGMENT_LEN.max(value.len().div_ceil(4));
     while !value.is_char_boundary(m) {
         m += 1;
     }
-    let mut rest: Vec<char> = value[m..].chars().collect();
-    for i in (1..rest.len()).rev() {
-        seed = seed
+    m
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 = self
+            .0
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let j = (seed >> 33) as usize % (i + 1);
-        rest.swap(i, j);
+        (self.0 >> 33) as usize % below
     }
-    let mut out = value[..m].to_owned();
-    out.extend(rest);
-    out
+}
+
+/// New text of `len` bytes holding a character of exactly the groups in
+/// `held` (as many as fit), anywhere in it, and as many as it likes.
+fn fresh_rest(len: usize, held: [bool; 5], seed: u64) -> String {
+    let mut rng = Lcg(seed);
+    let mut chars = Vec::new();
+    let mut left = len;
+    let mut pool: Vec<char> = PLAIN.to_vec();
+    for (group, &on) in GROUPS.iter().zip(&held) {
+        if on && left > 0 {
+            let one_byte: Vec<char> = group.iter().copied().filter(|c| c.is_ascii()).collect();
+            chars.push(one_byte[rng.next(one_byte.len())]);
+            left -= 1;
+            pool.extend_from_slice(group);
+        }
+    }
+    while left > 0 {
+        let c = pool[rng.next(pool.len())];
+        if c.len_utf8() <= left {
+            chars.push(c);
+            left -= c.len_utf8();
+        }
+    }
+    for i in (1..chars.len()).rev() {
+        chars.swap(i, rng.next(i + 1));
+    }
+    chars.into_iter().collect()
+}
+
+/// `value` with its anchor kept and a fresh rest: the same length, and the
+/// same groups of stops and backslash, so the same five bits.
+fn with_fresh_rest(value: &str, seed: u64) -> String {
+    let m = anchor_bytes(value);
+    let rest = &value[m..];
+    format!(
+        "{}{}",
+        &value[..m],
+        fresh_rest(rest.len(), groups_of(rest), seed)
+    )
 }
 
 proptest! {
     #[test]
     fn vaults_that_share_anchors_lengths_and_stop_bits_give_the_same_output(
-        values in prop::collection::vec((vault_value(), any::<u64>()), 1..4),
+        values in prop::collection::vec((vault_value(), any::<u64>(), any::<bool>()), 1..4),
         pieces in prop::collection::vec(
             (
                 any::<bool>(),
@@ -1518,14 +1671,33 @@ proptest! {
     ) {
         // Two vaults of up to three values, short ones among them. Each
         // value in the second has the first's anchor (or, if it is too
-        // short to have one, is the same) and the rest of its characters
-        // shuffled: the same length and the same bytes, so the same five
-        // bits. Whatever an agent sends, starts, whole values or noise,
-        // both give the same output, so it can't tell which it is talking
-        // to.
-        let a: Vec<String> = values.iter().map(|(v, _)| v.clone()).collect();
-        let b: Vec<String> = values.iter().map(|(v, seed)| shuffle_rest(v, *seed)).collect();
-        prop_assume!(a.iter().map(|v| scrub::cost(v)).sum::<usize>() <= MAX_TOTAL_COST);
+        // short to have one, is the same) and a rest written afresh with
+        // the same length and five bits, so escapes and stop bytes fall
+        // anywhere. Some values start with the one before's anchor and
+        // have its length, so the two share it. Whatever an agent sends,
+        // starts, whole values or noise, both vaults give the same output.
+        let mut a: Vec<String> = Vec::new();
+        for (value, seed, share) in &values {
+            let value = match a.last() {
+                Some(before) if *share && before.len() > scrub::MIN_FRAGMENT_LEN => {
+                    let m = anchor_bytes(before);
+                    format!("{}{}", &before[..m], fresh_rest(before.len() - m, groups_of(value), *seed))
+                }
+                _ => value.clone(),
+            };
+            a.push(value);
+        }
+        let b: Vec<String> = a
+            .iter()
+            .zip(&values)
+            .map(|(v, (_, seed, _))| with_fresh_rest(v, seed.rotate_left(17) ^ 0x5bd1))
+            .collect();
+        for (x, y) in a.iter().zip(&b) {
+            prop_assert_eq!(x.len(), y.len());
+            prop_assert_eq!(anchor_bytes(x), anchor_bytes(y));
+            prop_assume!(x.chars().count() >= 8 && y.chars().count() >= 8);
+        }
+        prop_assume!(a.iter().chain(&b).map(|v| scrub::cost(v)).sum::<usize>() <= MAX_TOTAL_COST);
         let handles = ["h0", "h1", "h2"];
         let sa = Scrubber::new(handles.iter().copied().zip(a.iter().map(String::as_str)));
         let sb = Scrubber::new(handles.iter().copied().zip(b.iter().map(String::as_str)));
