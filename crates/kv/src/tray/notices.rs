@@ -198,6 +198,17 @@ impl Notice {
             body.push('\n');
             body.push_str(&flat(&format!("body {sent}"), BODY_LEN));
         }
+        if let Some(scope) = approval
+            .session_scope
+            .as_deref()
+            .filter(|_| approval.can_grant)
+        {
+            body.push('\n');
+            body.push_str(&flat(
+                &format!("Allow for this session covers {scope}"),
+                BODY_LEN,
+            ));
+        }
         Notice {
             key,
             title: flat(&format!("{client} wants {handles}"), TITLE_LEN),
@@ -310,6 +321,7 @@ mod tests {
             headers: None,
             body: None,
             can_grant: false,
+            session_scope: None,
             expires_in_secs: 60,
         }
     }
@@ -321,6 +333,28 @@ mod tests {
         assert_eq!(notice.subtitle, "Run a command");
         assert_eq!(notice.body, "[\"terraform\", \"plan\"]\nin /work/infra");
         assert!(!notice.can_grant);
+    }
+
+    #[test]
+    fn a_notice_says_what_allow_for_this_session_covers() {
+        let scope = Some("this exact command in this directory".to_owned());
+        let granted = Approval {
+            can_grant: true,
+            session_scope: scope.clone(),
+            ..approval()
+        };
+        let notice = Notice::with_key(&granted, "kv-request-7-00".into());
+        assert!(
+            notice
+                .body
+                .ends_with("\nAllow for this session covers this exact command in this directory")
+        );
+        let not_granted = Approval {
+            session_scope: scope,
+            ..approval()
+        };
+        let notice = Notice::with_key(&not_granted, "kv-request-7-00".into());
+        assert!(!notice.body.contains("Allow for this session"));
     }
 
     #[test]

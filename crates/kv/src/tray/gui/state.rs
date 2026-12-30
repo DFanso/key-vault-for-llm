@@ -1169,6 +1169,7 @@ mod tests {
             headers: None,
             body: None,
             can_grant: true,
+            session_scope: None,
             expires_in_secs,
         }
     }

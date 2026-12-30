@@ -733,6 +733,11 @@ pub struct Approval {
     /// Whether `allow_session` can grant anything: the request named its
     /// agent session, and nothing shown about it had to be cut.
     pub can_grant: bool,
+    /// What `allow_session` would cover, such as `GET requests to
+    /// https://api.github.com`: only requests like this one. None when
+    /// `can_grant` is false, or from an older daemon.
+    #[serde(default)]
+    pub session_scope: Option<String>,
     pub expires_in_secs: u64,
 }
 

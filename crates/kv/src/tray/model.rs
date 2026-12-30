@@ -276,6 +276,16 @@ fn request(approval: &Approval) -> Item {
     if let Some(body) = &approval.body {
         items.push(Item::Text(one_line(&format!("body {body}"), DETAIL_LEN)));
     }
+    if let Some(scope) = approval
+        .session_scope
+        .as_deref()
+        .filter(|_| approval.can_grant)
+    {
+        items.push(Item::Text(one_line(
+            &format!("Allow for this session covers {scope}"),
+            DETAIL_LEN,
+        )));
+    }
     items.push(Item::Text(format!(
         "Expires in {}s",
         approval.expires_in_secs
