@@ -74,6 +74,7 @@ fn approval(id: u64, can_grant: bool) -> Approval {
         headers: None,
         body: None,
         can_grant,
+        session_scope: None,
         expires_in_secs: 42,
     }
 }

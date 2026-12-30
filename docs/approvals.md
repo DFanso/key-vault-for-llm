@@ -19,8 +19,17 @@ asked for:
 ![kv tui: two agent requests waiting for approval](images/tui-approvals.svg)
 
 - `a` allow once
-- `s` allow the same handles for this agent session until the handle's
-  `grant_ttl` (15 minutes unless set with `kv policy --grant-ttl`)
+- `s` allow requests like this one for this agent session until the
+  handle's `grant_ttl` (15 minutes unless set with `kv policy --grant-ttl`).
+  The request says what that covers (`s covers GET requests to
+  https://api.github.com`):
+  - `http_request`: the same method to the same host, on any path. Allowing
+    a `GET` never allows a `DELETE`, or a request to another host.
+  - `exec`: the same command, program and arguments exactly.
+  - `db_query`: any query with the handle. `db_connect`: new connection
+    URLs. `run`: starting the server again.
+
+  Anything else asks again.
 - `d` deny
 - `D` deny, and set the handles to `--mode deny`
 

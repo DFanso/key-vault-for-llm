@@ -245,6 +245,13 @@ fn approval_lines(approval: &Approval, selected: bool) -> Vec<Line<'static>> {
     if let Some(body) = &approval.body {
         lines.push(Line::raw(format!("    body {body}")));
     }
+    if let Some(scope) = approval
+        .session_scope
+        .as_ref()
+        .filter(|_| approval.can_grant)
+    {
+        lines.push(Line::styled(format!("    s covers {scope}"), dim()));
+    }
     lines.push(Line::styled(
         format!("    answer within {}s", approval.expires_in_secs),
         dim(),

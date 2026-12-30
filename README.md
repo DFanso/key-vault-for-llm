@@ -313,7 +313,7 @@ shows a desktop notification. Answer in whichever place suits you:
 
 | Where | How |
 |---|---|
-| **`kv tui`**, in a terminal | `a` allow once · `s` allow for the rest of the agent's session · `d` deny · `D` deny and block the handle |
+| **`kv tui`**, in a terminal | `a` allow once · `s` allow requests like it for the rest of the agent's session · `d` deny · `D` deny and block the handle |
 | **`kv tray`**, the menu bar icon (macOS, Windows, Linux) | its menu shows what's waiting; its window does everything the TUI does |
 | **The notification** (macOS) | its Allow and Deny buttons |
 

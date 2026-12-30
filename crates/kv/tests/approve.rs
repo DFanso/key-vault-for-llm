@@ -10,8 +10,8 @@ use common::*;
 use kv::daemon::{Prepared, Waiting};
 use kv_core::policy::Mode;
 use kv_core::proto::{
-    AgentErrorCode, AgentRequest, AgentResponse, ControlCommand, ControlErrorCode, ControlResponse,
-    SessionInfo, Verdict,
+    AgentErrorCode, AgentRequest, AgentResponse, ConnectCall, ControlCommand, ControlErrorCode,
+    ControlResponse, SessionInfo, Verdict,
 };
 
 fn ask_get() -> AgentRequest {
@@ -109,7 +109,9 @@ fn a_request_without_a_session_cannot_be_granted_for_a_session() {
     let mut f = fixture();
     let token = f.token();
     let waiting = f.wait(None, ask_get(), f.t0);
-    assert!(!f.overview(&token).approvals[0].can_grant);
+    let approval = f.overview(&token).approvals.remove(0);
+    assert!(!approval.can_grant);
+    assert_eq!(approval.session_scope, None);
     done(&f.decide(&token, waiting.id, Verdict::AllowSession));
     f.wait(None, ask_get(), f.t0);
 }
@@ -503,4 +505,128 @@ fn deny_always_also_withdraws_other_requests_for_the_handle() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_session_grant_covers_the_same_method_and_host_only() {
+    let mut f = Fixture::new();
+    let mut secret = openrouter(Mode::Ask);
+    secret.policy.allowed_hosts = vec!["openrouter.ai".into(), "api.openrouter.ai".into()];
+    f.add(secret);
+    let token = f.token();
+    let agent = session("s1");
+    let waiting = f.wait(Some(&agent), ask_get(), f.t0);
+    let approval = f.overview(&token).approvals.remove(0);
+    assert_eq!(
+        approval.session_scope.as_deref(),
+        Some("GET requests to https://openrouter.ai")
+    );
+    done(&f.decide(&token, waiting.id, Verdict::AllowSession));
+
+    // Another path on the same host, in any letter case of the method.
+    let mut other_path = get("openrouter", "https://openrouter.ai/api/v1/credits");
+    other_path.method = "get".into();
+    let prepared = f
+        .daemon
+        .prepare_in(Some(&agent), AgentRequest::HttpRequest(other_path), f.t0);
+    assert_eq!(job_decision(prepared), "approved");
+
+    // A write to the same host was never seen, so it asks again.
+    let mut delete = get("openrouter", "https://openrouter.ai/api/v1/keys/1");
+    delete.method = "DELETE".into();
+    f.wait(Some(&agent), AgentRequest::HttpRequest(delete), f.t0);
+    // So does a read from another host the handle allows.
+    f.wait(
+        Some(&agent),
+        AgentRequest::HttpRequest(get("openrouter", "https://api.openrouter.ai/v1/models")),
+        f.t0,
+    );
+}
+
+#[test]
+fn an_exec_grant_covers_only_the_same_command() {
+    let mut f = Fixture::new();
+    f.add(env_secret(
+        "aws",
+        &[("AWS_SECRET_ACCESS_KEY", AWS_KEY)],
+        &["terraform"],
+        Mode::Ask,
+    ));
+    let token = f.token();
+    let agent = session("s1");
+    let cwd = f.dir.path().to_path_buf();
+    let exec = |argv: &[&str]| AgentRequest::Exec(run(&["aws"], argv, cwd.clone()));
+    let waiting = f.wait(Some(&agent), exec(&["terraform", "plan"]), f.t0);
+    let approval = f.overview(&token).approvals.remove(0);
+    assert_eq!(
+        approval.session_scope.as_deref(),
+        Some("this exact command")
+    );
+    done(&f.decide(&token, waiting.id, Verdict::AllowSession));
+
+    let again = f
+        .daemon
+        .prepare_in(Some(&agent), exec(&["terraform", "plan"]), f.t0);
+    assert_eq!(job_decision(again), "approved");
+    f.wait(Some(&agent), exec(&["terraform", "apply"]), f.t0);
+    f.wait(Some(&agent), exec(&["terraform", "plan", "-destroy"]), f.t0);
+}
+
+#[test]
+fn a_query_grant_does_not_cover_a_connection_url() {
+    const PG_URL: &str = "postgres://app:pg-password-0123456789@db.internal.example:5432/app";
+    let mut f = Fixture::new();
+    f.add(postgres("pg", PG_URL, false, Mode::Ask));
+    let token = f.token();
+    let agent = session("s1");
+    let waiting = f.wait(
+        Some(&agent),
+        AgentRequest::DbQuery(query("pg", "select 1")),
+        f.t0,
+    );
+    let approval = f.overview(&token).approvals.remove(0);
+    assert_eq!(approval.session_scope.as_deref(), Some("any query"));
+    done(&f.decide(&token, waiting.id, Verdict::AllowSession));
+
+    let again = f.daemon.prepare_in(
+        Some(&agent),
+        AgentRequest::DbQuery(query("pg", "select 2")),
+        f.t0,
+    );
+    assert_eq!(job_decision(again), "approved");
+    f.wait(
+        Some(&agent),
+        AgentRequest::DbConnect(ConnectCall {
+            ttl_secs: Some(600),
+            ..lease("pg")
+        }),
+        f.t0,
+    );
+}
+
+#[test]
+fn a_base_url_grant_does_not_name_the_hidden_address() {
+    let mut f = Fixture::new();
+    let mut secret = dokploy();
+    secret.policy.mode = Mode::Ask;
+    f.add(secret);
+    let token = f.token();
+    let agent = session("s1");
+    let waiting = f.wait(
+        Some(&agent),
+        AgentRequest::HttpRequest(get("dokploy", "/projects?all=1")),
+        f.t0,
+    );
+    let approval = f.overview(&token).approvals.remove(0);
+    assert_eq!(
+        approval.session_scope.as_deref(),
+        Some("GET requests to the handle's address")
+    );
+    done(&f.decide(&token, waiting.id, Verdict::AllowSession));
+    let again = f.daemon.prepare_in(
+        Some(&agent),
+        AgentRequest::HttpRequest(get("dokploy", "/users")),
+        f.t0,
+    );
+    assert_eq!(job_decision(again), "approved");
 }

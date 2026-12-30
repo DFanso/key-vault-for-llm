@@ -95,6 +95,12 @@ pub fn card(state: &WindowState, approval: &Approval) -> Card {
         (Verdict::Deny, "Deny".to_owned()),
     ];
     if approval.can_grant {
+        if let Some(scope) = approval.session_scope.as_deref().filter(|s| !s.is_empty()) {
+            facts.push((
+                KvIcon::Clock,
+                format!("Allow for this session covers {}", printable(scope, CUT)),
+            ));
+        }
         buttons.push((Verdict::AllowSession, "Allow for this session".to_owned()));
     }
     buttons.push((Verdict::AllowOnce, "Allow once".to_owned()));
@@ -332,6 +338,7 @@ mod tests {
             headers: Some("Idempotency-Key".into()),
             body: Some("512 bytes: {\"amount\":…".into()),
             can_grant,
+            session_scope: None,
             expires_in_secs: 42,
         }
     }
@@ -391,6 +398,22 @@ mod tests {
             s.decide(7, verdict);
             assert!(s.take_outbox().is_empty());
         }
+    }
+
+    #[test]
+    fn the_card_says_what_allow_for_this_session_covers() {
+        let mut granted = approval(1, true);
+        granted.session_scope = Some("POST requests to https://api.stripe.com".into());
+        let mut not_granted = approval(2, false);
+        not_granted.session_scope = Some("POST requests to https://api.stripe.com".into());
+        let shown = cards(&with(vec![granted, not_granted]));
+        let covers = |card: &Card| {
+            card.facts.iter().any(|(_, fact)| {
+                fact == "Allow for this session covers POST requests to https://api.stripe.com"
+            })
+        };
+        assert!(covers(&shown[0]));
+        assert!(!covers(&shown[1]));
     }
 
     #[test]

@@ -237,6 +237,8 @@ struct Pending {
     /// never can: each one waits for the user. Nor can a request whose
     /// shown text had to be cut.
     grantable: bool,
+    /// What "allow for the session" would cover; none for a share.
+    scope: Option<Scope>,
     /// For a share, what to record once the user allows it.
     sent: Option<Sent>,
     /// The line its notification said, for the reminder.
@@ -251,7 +253,56 @@ struct Pending {
 struct Grant {
     session: String,
     handle: String,
+    /// Only requests like the one allowed (see `Scope`).
+    scope: Scope,
     until: Instant,
+}
+
+/// What "allow for the session" covers: requests like the one the user
+/// saw, so allowing a harmless request never lets a different one
+/// through unseen. Anything outside it asks again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scope {
+    /// `http_request`: the same method to the same origin (scheme, host and
+    /// port), on any path. `named` is false for a base_url handle, whose
+    /// address the prompt does not show.
+    Http {
+        method: String,
+        origin: String,
+        named: bool,
+    },
+    /// `exec`: the same command, program and arguments exactly.
+    Exec { argv: Vec<String> },
+    /// `db_query`, `db_connect` and `run`, by tool: allowing queries does
+    /// not allow a connection URL. A `run` handle starts one fixed command.
+    Tool(&'static str),
+}
+
+impl Scope {
+    fn http(method: &str, url: &url::Url, named: bool) -> Self {
+        Self::Http {
+            method: method.to_ascii_uppercase(),
+            origin: url.origin().ascii_serialization(),
+            named,
+        }
+    }
+
+    /// What the prompt says "allow for the session" covers.
+    fn describe(&self) -> String {
+        match self {
+            Self::Http {
+                method,
+                origin,
+                named: true,
+            } => format!("{method} requests to {origin}"),
+            Self::Http { method, .. } => format!("{method} requests to the handle's address"),
+            Self::Exec { .. } => "this exact command".into(),
+            Self::Tool("db_query") => "any query".into(),
+            Self::Tool("db_connect") => "new connection URLs".into(),
+            Self::Tool("run") => "starting it again".into(),
+            Self::Tool(tool) => format!("{tool} requests"),
+        }
+    }
 }
 
 /// What `prepare` knows about a request that has to wait for approval.
@@ -270,6 +321,8 @@ struct Ask {
     /// printable.
     body: Option<String>,
     grantable: bool,
+    /// What "allow for the session" would cover; none for a share.
+    scope: Option<Scope>,
     sent: Option<Sent>,
 }
 
@@ -593,6 +646,7 @@ impl Daemon {
         });
         let ask = Ask {
             tool: "send_share",
+            scope: None,
             ask: vec![call.handle.clone()],
             handles: call.handle.clone(),
             summary: summary.clone(),
@@ -1049,6 +1103,14 @@ impl Daemon {
             method: &call.method,
             url: url.as_str(),
         };
+        let base_url = matches!(
+            secret.value,
+            SecretValue::Http {
+                base_url: Some(_),
+                ..
+            }
+        );
+        let scope = Scope::http(&call.method, &url, !base_url);
         let (decision, ask) = match evaluate(&secret, &operation) {
             Decision::Allow => ("auto", false),
             Decision::Deny(reason) => {
@@ -1058,7 +1120,10 @@ impl Daemon {
                     agent_error(AgentErrorCode::PolicyDenied, reason),
                 );
             }
-            Decision::Ask => ("approved", !self.granted(session, &call.handle, now)),
+            Decision::Ask => (
+                "approved",
+                !self.granted(session, &call.handle, &scope, now),
+            ),
         };
         if ask && self.approvals.len() >= MAX_PENDING {
             return refuse(self, "denied", too_many_waiting());
@@ -1091,6 +1156,7 @@ impl Daemon {
         }
         let ask = Ask {
             tool: "http_request",
+            scope: Some(scope),
             ask: vec![handle.clone()],
             handles: handle,
             summary,
@@ -1163,6 +1229,9 @@ impl Daemon {
                 return refuse(self, "invalid", bad(&message));
             }
         }
+        let scope = Scope::Exec {
+            argv: call.argv.clone(),
+        };
         let mut env = Vec::new();
         let mut job_files: Vec<JobFile> = Vec::new();
         let mut set_by: BTreeMap<String, &str> = BTreeMap::new();
@@ -1183,7 +1252,7 @@ impl Daemon {
                 Decision::Allow => {}
                 Decision::Ask => {
                     asked = true;
-                    if !self.granted(session, name, now) {
+                    if !self.granted(session, name, &scope, now) {
                         asks.push(name.clone());
                     }
                 }
@@ -1270,6 +1339,7 @@ impl Daemon {
         }
         let ask = Ask {
             tool: "exec",
+            scope: Some(scope),
             ask: asks,
             handles,
             summary,
@@ -1346,7 +1416,8 @@ impl Daemon {
             }
             _ => {}
         }
-        let ask = decision == Decision::Ask && !self.granted(session, &call.handle, now);
+        let ask = decision == Decision::Ask
+            && !self.granted(session, &call.handle, &Scope::Tool("db_query"), now);
         if ask && self.approvals.len() >= MAX_PENDING {
             return refuse(self, "denied", too_many_waiting());
         }
@@ -1373,6 +1444,7 @@ impl Daemon {
         }
         let ask = Ask {
             tool: "db_query",
+            scope: Some(Scope::Tool("db_query")),
             ask: vec![handle.clone()],
             handles: handle,
             summary,
@@ -1420,7 +1492,8 @@ impl Daemon {
                 agent_error(AgentErrorCode::PolicyDenied, reason),
             );
         }
-        let ask = decision == Decision::Ask && !self.granted(session, &call.handle, now);
+        let ask = decision == Decision::Ask
+            && !self.granted(session, &call.handle, &Scope::Tool("db_connect"), now);
         if ask && self.approvals.len() >= MAX_PENDING {
             return refuse(self, "denied", too_many_waiting());
         }
@@ -1459,6 +1532,7 @@ impl Daemon {
         }
         let ask = Ask {
             tool: "db_connect",
+            scope: Some(Scope::Tool("db_connect")),
             ask: vec![handle.clone()],
             handles: handle,
             summary,
@@ -1516,7 +1590,8 @@ impl Daemon {
                 agent_error(AgentErrorCode::PolicyDenied, reason),
             );
         }
-        let ask = decision == Decision::Ask && !self.granted(session, &handle, now);
+        let ask =
+            decision == Decision::Ask && !self.granted(session, &handle, &Scope::Tool("run"), now);
         if ask && self.approvals.len() >= MAX_PENDING {
             return refuse(self, &program, "denied", too_many_waiting());
         }
@@ -1562,6 +1637,7 @@ impl Daemon {
         }
         let ask = Ask {
             tool: "run",
+            scope: Some(Scope::Tool("run")),
             ask: vec![handle.clone()],
             handles: handle,
             summary: program.clone(),
@@ -1576,11 +1652,17 @@ impl Daemon {
         self.queue(ask, job, session, now)
     }
 
-    fn granted(&self, session: Option<&SessionInfo>, handle: &str, now: Instant) -> bool {
+    fn granted(
+        &self,
+        session: Option<&SessionInfo>,
+        handle: &str,
+        scope: &Scope,
+        now: Instant,
+    ) -> bool {
         session.is_some_and(|session| {
-            self.grants
-                .iter()
-                .any(|g| g.session == session.id && g.handle == handle && g.until > now)
+            self.grants.iter().any(|g| {
+                g.session == session.id && g.handle == handle && g.scope == *scope && g.until > now
+            })
         })
     }
 
@@ -1631,6 +1713,7 @@ impl Daemon {
             client,
             session: session.map(|s| s.id.clone()),
             grantable: ask.grantable && !cut,
+            scope: ask.scope,
             sent: ask.sent,
             notice: notice.clone(),
             queued: now,
@@ -1728,7 +1811,8 @@ impl Daemon {
         match verdict {
             Verdict::AllowOnce | Verdict::Deny => {}
             Verdict::AllowSession => {
-                if let Some(session) = pending.session.as_ref().filter(|_| pending.grantable) {
+                let session = pending.session.as_ref().filter(|_| pending.grantable);
+                if let (Some(session), Some(scope)) = (session, &pending.scope) {
                     self.grants.retain(|g| g.until > now);
                     for handle in &pending.ask {
                         let ttl = vault
@@ -1737,6 +1821,7 @@ impl Daemon {
                         self.grants.push(Grant {
                             session: session.clone(),
                             handle: handle.clone(),
+                            scope: scope.clone(),
                             until: now + ttl,
                         });
                     }
@@ -2134,6 +2219,11 @@ impl Daemon {
                 headers: p.headers.clone(),
                 body: p.body.clone(),
                 can_grant: p.session.is_some() && p.grantable,
+                session_scope: p
+                    .scope
+                    .as_ref()
+                    .filter(|_| p.session.is_some() && p.grantable)
+                    .map(Scope::describe),
                 expires_in_secs: p.expires.saturating_duration_since(now).as_secs(),
             })
             .collect();
