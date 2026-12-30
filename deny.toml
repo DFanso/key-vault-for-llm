@@ -22,10 +22,8 @@ allow-git = []
 
 [advisories]
 # Every advisory fails the check unless it is listed here with its reason.
-# Most are "unmaintained" with no maintained release to move to. One,
-# RUSTSEC-2026-0724, is a vulnerability in zbus 5 that only GPUI's Linux
-# backend still brings in (see its entry). Revisit them on every GPUI or gtk
-# bump.
+# Each one is "unmaintained" with no maintained release to move to; none is
+# a vulnerability. Revisit them on every GPUI or gtk bump.
 ignore = [
     # Through gtk 0.18 (tray-icon's Linux menu): gtk3-rs is end of life and
     # tray-icon has no GTK 4 backend yet. Build-time proc macros only.
@@ -42,14 +40,6 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: zbus 5 types (GPUI Linux, oo7, notify); no upgrade yet" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: as zvariant" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: as zvariant" },
-    # zbus 5 comes only through GPUI's Linux backend: gpui-pre-linux needs
-    # accesskit_unix 0.24, ashpd 0.13 and oo7 0.6, all on zbus 5, and no
-    # fixed zbus 5.x exists. A peer on the session bus can stop one of those
-    # connections reading: a denial of service, Linux only, no secrets
-    # exposed. kv's own zbus 6 is fixed from 6.9.0, and [bans] below keeps it
-    # there, since this ignore goes by advisory, not by version. Revisit on
-    # every GPUI bump.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5: only via gpui-pre (accesskit_unix, ashpd, oo7); Linux session-bus denial of service; no fixed 5.x. zbus 6 held at 6.9+ by [bans]" },
     # Already in kv 1.9 (duration settings) and under GPUI; no maintained
     # release to move to yet.
     { id = "RUSTSEC-2026-0542", reason = "humantime: kv-core's duration parsing; no maintained successor yet" },
@@ -80,8 +70,3 @@ allow = [
 
 [bans]
 multiple-versions = "allow"
-# zbus 6 before 6.9.0 has RUSTSEC-2026-0724, which [advisories] ignores for
-# GPUI's zbus 5 only.
-deny = [
-    { crate = "zbus:>=6.0.0, <6.9.0", reason = "RUSTSEC-2026-0724: kv's zbus 6 must stay at 6.9.0 or later" },
-]
