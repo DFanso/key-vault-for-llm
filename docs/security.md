@@ -16,20 +16,34 @@ What kv does:
   and JSON-escaped forms, in either letter case, and what is left of a
   secret, or of one of those forms, that is cut short.
   - A secret cut short is caught when its first quarter, and at least 12
-    bytes of it, is shown. That start is replaced together with the token
-    text after it: up to a space, a quote, a control character or a
-    character beyond ASCII (unless the secret itself has those), and no
-    further than the whole secret would reach.
+    bytes of it, is shown. That start is replaced together with the text
+    after it, up to the first space, quote, control character or character
+    beyond ASCII. If the secret itself holds any of those, none of them
+    stop it. The span never reaches further than that kind of form could
+    for a secret of that length.
   - What is replaced never depends on whether the text after that start
     goes on like the secret, so the output can't be used to check guesses
-    at the rest of it. The cost is that text which only shares that start
-    with a secret is replaced too. For a secret whose first quarter is
-    public, such as a webhook URL, a mention of that address can come back
-    as `[kv:<handle>]`.
-  - Not caught: values shorter than 8 characters; the end of a secret or a
-    piece from its middle on its own; the rest of a longer secret that
-    starts with a shorter one, after the shorter one is replaced; a value
-    written some other way.
+    at the rest of it character by character. Once an agent knows that
+    start, two things about the secret can still show: its exact length,
+    and one bit saying whether it holds any space, quote, control character
+    or character beyond ASCII.
+  - Text that only shares that start with a secret is replaced too. Where
+    a secret's first quarter is public, ordinary text gets replaced. For
+    example: a JWT, whose standard header plus `eyJzdWIiOi` fills the first
+    quarter; an OpenSSH ed25519 key; a webhook URL; a short URL or
+    connection string, where 12 bytes are `https://` plus four characters.
+    A mention of such an address can come back as `[kv:<handle>]`.
+  - For a secret that holds spaces or line breaks, a span crosses them.
+    So when its start is public, it can swallow the lines that follow, up
+    to the span's limit.
+  - Not caught:
+    - values shorter than 8 characters;
+    - the end of a secret, or a piece from its middle, on its own;
+    - the rest of a longer secret that starts with a shorter one, once the
+      shorter one is replaced;
+    - the rest of a secret that holds another secret in the vault, since a
+      span stops where that one's `[kv:<handle>]` starts;
+    - a value written some other way.
 - The vault file is encrypted with XChaCha20-Poly1305 under a key derived
   from your passphrase with Argon2id. While unlocked, the daemon holds the
   key in memory it locks against swapping (best effort) and keeps out of core

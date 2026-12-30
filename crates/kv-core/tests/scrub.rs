@@ -197,12 +197,14 @@ fn an_encoded_secret_cut_short_is_scrubbed() {
 #[test]
 fn a_unicode_secret_cut_short_is_scrubbed_on_a_character_boundary() {
     let s = Scrubber::new([("pw", "pässwörd-sëcret-0123")]);
-    // Characters beyond ASCII don't end a span for a value that has them.
-    assert_eq!(scrub(&s, "pw: pässwörd-s… done"), "pw: [kv:pw] done");
-    assert_eq!(scrub(&s, "pässwörd-sècret done"), "[kv:pw] done");
-    // A cap that falls inside a character backs up to its start.
-    let out = scrub(&s, "pässwörd-sëcretéééééé");
-    assert!(out.starts_with("[kv:pw]"), "{out}");
+    // A value with characters beyond ASCII has no stops: its span runs to
+    // the cap, six times its 23 bytes (its JSON form shares the anchor).
+    assert_eq!(scrub(&s, "pw: pässwörd-s… done"), "pw: [kv:pw]");
+    assert_eq!(scrub(&s, "pässwörd-sècret done"), "[kv:pw]");
+    // A cap that falls inside a character backs up to its start: the
+    // cap lands on the second byte of an `é` at 137.
+    let input = format!("pässwörd-sx{}", "é".repeat(80));
+    assert_eq!(scrub(&s, &input), format!("[kv:pw]{}", "é".repeat(18)));
 }
 
 #[test]
@@ -453,10 +455,11 @@ fn the_output_does_not_tell_whether_a_guess_is_right() {
 #[test]
 fn text_after_an_anchor_is_replaced_up_to_the_cap() {
     let s = Scrubber::new([("openrouter", KEY)]);
-    // Twelve bytes of the key, then 100 that aren't: the span reaches as
-    // far as the whole key would, and no further.
-    let input = format!("{}{} end", &KEY[..12], "x".repeat(100));
-    let expected = format!("[kv:openrouter]{} end", "x".repeat(100 - (KEY.len() - 12)));
+    // Twelve bytes of the key, then 200 that aren't: the span reaches as
+    // far as a JSON form of a 25-byte value could (6 bytes each), and no
+    // further, whatever those bytes are.
+    let input = format!("{}{} end", &KEY[..12], "x".repeat(200));
+    let expected = format!("[kv:openrouter]{} end", "x".repeat(212 - 6 * KEY.len()));
     assert_eq!(scrub(&s, &input), expected);
     for size in [1, 5, 64] {
         assert_eq!(streamed(&s, input.as_bytes(), size), expected.as_bytes());
@@ -469,10 +472,14 @@ fn a_span_that_runs_into_another_value_leaves_none_of_it() {
         ("a", "abcdefghijklmnopqrstuvwx"),
         ("b", "QRSTUVWXYZ0123456789abcd"),
     ]);
-    // The first span ends at its cap, inside the second value's start:
-    // the spans join, so nothing of either is left.
-    let input = "abcdefghijklmnop.QRSTUVWXYZ012… end";
-    assert_eq!(scrub(&s, input), "[kv:a]… end");
+    assert_eq!(
+        scrub(&s, "abcdefghijklmnop.QRSTUVWXYZ012… end"),
+        "[kv:a]… end"
+    );
+    // The first span ends at its cap (6 x 24 bytes) five bytes into the
+    // second value's anchor: the spans join, so nothing of it is left.
+    let input = format!("abcdefghijkl{}QRSTUVWXYZ0123456789 end", "x".repeat(127));
+    assert_eq!(scrub(&s, &input), "[kv:a] end");
     for size in 1..8 {
         assert_eq!(
             streamed(&s, input.as_bytes(), size),
@@ -506,10 +513,189 @@ fn an_encoded_anchor_spells_as_much_of_the_value_as_a_raw_one() {
 #[test]
 fn a_passphrase_cut_short_is_replaced_across_its_spaces() {
     let s = Scrubber::new([("pw", "correct horse battery staple")]);
-    assert_eq!(scrub(&s, "pw: correct horse batt…"), "pw: [kv:pw]…");
+    // It runs on to its cap, across spaces and lines: 6 x 28 bytes.
+    let rest = "x".repeat(200);
+    let out = scrub(&s, &format!("pw: correct horse batt…\nnext {rest}"));
+    let left = 4 + "correct horse batt…\nnext ".len() + 200 - 6 * 28;
+    assert_eq!(out, format!("pw: [kv:pw]{}", "x".repeat(left - 4)));
     // A value without spaces stops at the first one.
     let s = Scrubber::new([("openrouter", KEY)]);
     assert_eq!(scrub(&s, "sk-or-v1-0123 abc"), "[kv:openrouter] abc");
+}
+
+/// The anchored forms of `secret`, as the scrubber builds them: each form
+/// with how many of its bytes are its anchor.
+fn anchored_forms(secret: &str) -> Vec<(String, usize)> {
+    let mut m = scrub::MIN_FRAGMENT_LEN.max(secret.len().div_ceil(4));
+    while !secret.is_char_boundary(m) {
+        m += 1;
+    }
+    let mut out: Vec<(String, usize)> = text_forms(secret)
+        .into_iter()
+        .zip(text_forms(&secret[..m]))
+        .map(|(form, start)| (form, start.len()))
+        .collect();
+    for (i, form) in base64_cores(secret).into_iter().enumerate() {
+        let offset = i % 3;
+        let anchor = (offset + m) * 8 / 6 - (offset * 8).div_ceil(6);
+        out.push((form, anchor));
+    }
+    out
+}
+
+#[test]
+fn no_byte_after_any_anchor_changes_the_output() {
+    // For every form, every position after its anchor and every byte: the
+    // real form cut there and a fake that shares only the anchor come back
+    // the same.
+    for secret in [
+        KEY,
+        "Zq9!xR2#mK7vW4pL$db-internal/5432",
+        "pass phrase with spaces 42",
+    ] {
+        let s = Scrubber::new([("h", secret)]);
+        for (form, anchor) in anchored_forms(secret) {
+            let form = form.as_bytes();
+            let fake: Vec<u8> = form[..anchor]
+                .iter()
+                .copied()
+                .chain(
+                    form[anchor..]
+                        .iter()
+                        .map(|&b| if b == b'Q' { b'R' } else { b'Q' }),
+                )
+                .collect();
+            for k in anchor..form.len() {
+                for byte in 0..=255u8 {
+                    if k + 1 == form.len() && byte == form[k] {
+                        // The whole form: the first pass, which needs all of it.
+                        continue;
+                    }
+                    let mut real = b"x=".to_vec();
+                    real.extend_from_slice(&form[..k]);
+                    real.push(byte);
+                    real.extend_from_slice(b" rest");
+                    let mut guess = b"x=".to_vec();
+                    guess.extend_from_slice(&fake[..k]);
+                    guess.push(byte);
+                    guess.extend_from_slice(b" rest");
+                    assert_eq!(
+                        s.scrub(&real),
+                        s.scrub(&guess),
+                        "{secret:?} form {:?} cut at {k}, byte {byte}",
+                        String::from_utf8_lossy(form)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_cap_depends_only_on_the_length() {
+    // Same first quarter, same length; one has punctuation that percent and
+    // JSON forms escape, the other has none. The spans reach as far.
+    let plain = "sk-or-v1-0123456789abcdef";
+    let marked = "sk-or-v1-0123/!$/!$/!$/!$";
+    assert_eq!(plain.len(), marked.len());
+    let probe = format!("{}{} end", &plain[..12], "x".repeat(400));
+    let a = Scrubber::new([("h", plain)]).scrub(probe.as_bytes());
+    let b = Scrubber::new([("h", marked)]).scrub(probe.as_bytes());
+    assert_eq!(a, b);
+    // A longer value reaches further.
+    let longer = Scrubber::new([("h", "sk-or-v1-0123456789abcdefg")]).scrub(probe.as_bytes());
+    assert_ne!(a, longer);
+}
+
+#[test]
+fn a_value_with_any_stop_byte_has_no_stops() {
+    // Which stop bytes a value holds does not show: a tab, a `<` and an
+    // accent give the same spans. A value with none stops at each.
+    let probes = [
+        "a b", "a\tb", "a<b", "a'b", "a\"b", "a`b", "a>b", "a…b", "a\nb",
+    ];
+    let tail = "x".repeat(40);
+    let with = [
+        "abcdefghijkl\tmnopqrstuvwxyz0123",
+        "abcdefghijkl<mnopqrstuvwxyz0123",
+        "abcdefghijklémnopqrstuvwxyz012",
+    ];
+    for probe in probes {
+        let input = format!("abcdefghijkl{probe} {tail}");
+        let outs: Vec<Vec<u8>> = with
+            .iter()
+            .map(|v| {
+                assert_eq!(v.len(), 31);
+                Scrubber::new([("h", *v)]).scrub(input.as_bytes())
+            })
+            .collect();
+        assert!(outs.windows(2).all(|w| w[0] == w[1]), "{probe:?}");
+        let none = Scrubber::new([("h", "abcdefghijklmnopqrstuvwxyz01234")]);
+        assert_eq!(
+            none.scrub(input.as_bytes()),
+            format!("[kv:h]{}", &input[13..]).into_bytes(),
+            "{probe:?}"
+        );
+    }
+}
+
+#[test]
+fn a_base64_anchor_ends_at_the_last_character_its_bytes_decide() {
+    // At offset 1, 12 bytes of the value decide 15 characters; the 16th
+    // carries two bits of the 13th byte, so it is not part of the anchor.
+    let s = Scrubber::new([("openrouter", KEY)]);
+    let encoded = STANDARD.encode(format!("a{KEY}"));
+    let core = &encoded[2..];
+    assert_eq!(
+        scrub(&s, &format!("{} x", &core[..15])),
+        "[kv:openrouter] x"
+    );
+    assert_eq!(
+        scrub(&s, &format!("{} x", &core[..14])),
+        format!("{} x", &core[..14])
+    );
+    // Whatever the 16th character is, the output is the same.
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let first = s.scrub(format!("{}A x", &core[..15]).as_bytes());
+    for c in alphabet.chars() {
+        assert_eq!(
+            s.scrub(format!("{}{c} x", &core[..15]).as_bytes()),
+            first,
+            "{c}"
+        );
+    }
+}
+
+#[test]
+fn a_span_open_across_a_resume_onto_another_scrubber_still_ends() {
+    let old = Scrubber::new([("openrouter", KEY)]);
+    let new = Scrubber::new([("openrouter", KEY), ("db", "pw-0123456789-abcdef")]);
+    let mut stream = old.stream();
+    // The anchor and more token text: the label goes out, the span is open.
+    let out = stream.push(format!("x {}zzzz", &KEY[..12]).as_bytes());
+    assert_eq!(String::from_utf8(out.clone()).unwrap(), "x [kv:openrouter]");
+    let mut stream = new.resume(stream.into_pending());
+    let mut out = out;
+    out.extend(stream.push(b"zzzz end pw-0123456789-abcdef\n"));
+    out.extend(stream.finish());
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "x [kv:openrouter] end [kv:db]\n"
+    );
+}
+
+#[test]
+fn a_value_holding_another_stops_where_its_label_starts() {
+    // The first pass replaces the inner value, and a span ends where a label
+    // starts, so what comes after the inner value is not caught.
+    let s = Scrubber::new([
+        ("inner", "inner-secret-value"),
+        ("outer", "abcdefghijkl-inner-secret-value-tail"),
+    ]);
+    assert_eq!(
+        scrub(&s, "abcdefghijkl-inner-secret-value-ta…"),
+        "[kv:outer][kv:inner]-ta…"
+    );
 }
 
 #[test]

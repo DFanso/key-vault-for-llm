@@ -6,16 +6,19 @@
 //! its first quarter, and at least [`MIN_FRAGMENT_LEN`] bytes of it. Where
 //! an anchor appears, it is replaced together with the token text after it
 //! (up to a space, a quote, a control character or the like, and never
-//! further than the whole form would reach). A traceback or a log line
-//! that shows only the first part of a token is caught that way.
+//! further than a form of that kind could reach for a value that long). A
+//! traceback or a log line that shows only the first part of a token is
+//! caught that way.
 //!
-//! What is replaced depends only on the anchors and on the text, never on
-//! whether the bytes after an anchor go on like the value. Otherwise the
-//! output would tell an agent whether a guessed next character is right,
-//! and it could read a value whose start is public (a URL, a JWT header)
-//! one character at a time. So text that only shares an anchor with a
-//! value is replaced too. Only starts are caught: a value's last part on
-//! its own, or a piece from its middle, still gets through.
+//! What is replaced depends on the text and the anchors, and otherwise
+//! only on each value's length and on one bit: whether it holds a stop
+//! byte (`STOPS`). It never depends on whether the bytes after an anchor go
+//! on like the value. Otherwise the output would tell an agent whether a
+//! guessed next character is right, and it could read a value whose start
+//! is public (a URL, a JWT header) one character at a time. So text that
+//! only shares an anchor with a value is replaced too. Only starts are
+//! caught: a value's last part on its own, or a piece from its middle,
+//! still gets through.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -41,11 +44,12 @@ pub const MIN_FRAGMENT_LEN: usize = 12;
 
 /// Bytes that end the token text after an anchor: ASCII whitespace and
 /// control characters, quotes, backticks, angle brackets, and any
-/// character beyond ASCII (an ellipsis, say). A byte that the value's form
-/// itself holds does not, so a passphrase or a private key cut short is
-/// replaced across its spaces and line breaks; and when the form holds any
-/// character beyond ASCII, none of them do. Either way a span ends where a
-/// character starts.
+/// character beyond ASCII (an ellipsis, say). A value that holds any of
+/// them has no stops at all: its spans end at their cap or where a label
+/// starts, so a passphrase or a private key cut short is replaced across
+/// its spaces and line breaks. That is one bit about the value, not which
+/// of these bytes it holds. Either way a span ends where a character
+/// starts.
 const STOPS: [u64; 4] = {
     let mut set = [0u64; 4];
     let mut byte = 0;
@@ -133,14 +137,16 @@ struct Fragments {
 }
 
 struct AnchorEnd {
-    /// The longest form that starts with this anchor (ASCII case aside):
-    /// a span from it reaches no further than that from its start.
+    /// How far a span from it may reach from its start: the most any form
+    /// that starts with this anchor (ASCII case aside) could take for a
+    /// value of that length, whatever the value holds. A form's own length
+    /// would tell how many of its characters needed escaping.
     cap: usize,
     /// The index into `labels` of what replaces it: the first value's, when
     /// forms of several values start alike.
     label: usize,
     /// The index into `stop_sets` of the bytes that end its span: `STOPS`,
-    /// less every byte those forms hold.
+    /// or none when a value with this anchor holds one of them.
     stops: usize,
 }
 
@@ -411,55 +417,37 @@ impl Patterns {
 }
 
 impl Fragments {
-    /// `all` holds each form of each value, with its anchor's length and
-    /// the index into `labels` of what replaces it.
-    fn new(all: Vec<(Vec<u8>, usize, usize)>, labels: Vec<Vec<u8>>) -> Self {
+    /// `all` holds each anchored form of each value (`anchored_variants`)
+    /// and the index into `labels` of what replaces it.
+    fn new(all: Vec<(Anchored, usize)>, labels: Vec<Vec<u8>>) -> Self {
         let mut by_anchor: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut anchors = Vec::new();
-        // Per anchor: its cap, label, and every byte its forms hold.
-        let mut found: Vec<(usize, usize, ByteSet)> = Vec::new();
-        for (form, anchor_len, label) in all {
-            let anchor = form[..anchor_len].to_ascii_lowercase();
+        let mut ends: Vec<AnchorEnd> = Vec::new();
+        for (form, label) in all {
+            let anchor = form.anchor.to_ascii_lowercase();
             let id = *by_anchor.entry(anchor.clone()).or_insert_with(|| {
                 anchors.push(anchor);
-                found.push((0, label, [0; 4]));
-                found.len() - 1
+                ends.push(AnchorEnd {
+                    cap: 0,
+                    label,
+                    stops: 0,
+                });
+                ends.len() - 1
             });
-            let (cap, first, bytes) = &mut found[id];
-            *cap = (*cap).max(form.len());
-            *first = (*first).min(label);
-            for &b in &form {
-                bytes[usize::from(b) / 64] |= 1 << (b % 64);
-            }
-            if !form.is_ascii() {
-                // Every byte beyond ASCII, so a span never stops inside a
-                // character.
-                bytes[2] = u64::MAX;
-                bytes[3] = u64::MAX;
+            let end = &mut ends[id];
+            end.cap = end.cap.max(form.cap);
+            end.label = end.label.min(label);
+            if form.unstoppable {
+                end.stops = 1;
             }
         }
-        let mut stop_sets: Vec<ByteSet> = Vec::new();
-        let ends = found
-            .into_iter()
-            .map(|(cap, label, bytes)| {
-                let set: ByteSet = std::array::from_fn(|i| STOPS[i] & !bytes[i]);
-                let stops = match stop_sets.iter().position(|s| *s == set) {
-                    Some(i) => i,
-                    None => {
-                        stop_sets.push(set);
-                        stop_sets.len() - 1
-                    }
-                };
-                AnchorEnd { cap, label, stops }
-            })
-            .collect();
         Self {
             // An anchor is the start of a form the first pass looks for, so
             // a stream holds back for it with the first pass's prefixes
             // (`held_within`), and its own would only cost memory.
             anchors: Patterns::new(&anchors, MatchKind::Standard, false),
             ends,
-            stop_sets,
+            stop_sets: vec![STOPS, [0; 4]],
             labels,
         }
     }
@@ -636,8 +624,8 @@ impl Scrubber {
                 patterns.push(pattern);
                 replacements.push(replacement.clone());
             }
-            for (form, anchor) in anchored_variants(value) {
-                forms.push((form, anchor, labels.len() - 1));
+            for form in anchored_variants(value) {
+                forms.push((form, labels.len() - 1));
             }
         }
         Self {
@@ -810,7 +798,10 @@ impl StreamScrubber<'_> {
 
 fn variants(value: &str) -> Vec<Vec<u8>> {
     let raw = value.as_bytes();
-    let mut out = text_variants(value);
+    let mut out: Vec<Vec<u8>> = text_variants(value)
+        .into_iter()
+        .map(|(form, _)| form)
+        .collect();
     for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
         for offset in 0..3 {
             out.extend(base64_core(engine, raw, offset));
@@ -823,46 +814,81 @@ fn variants(value: &str) -> Vec<Vec<u8>> {
 }
 
 /// Every form of `value` but base64, always the same number in the same
-/// order, so the forms of a value and of its start line up.
-fn text_variants(value: &str) -> Vec<Vec<u8>> {
+/// order, so the forms of a value and of its start line up. Each comes
+/// with the most bytes its kind of form takes per byte of the value: 1 raw,
+/// 2 in hex, 3 percent-encoded (`%XX`), 6 JSON-escaped (`\u00XX`).
+fn text_variants(value: &str) -> Vec<(Vec<u8>, usize)> {
     let raw = value.as_bytes();
     let mut out = vec![
-        raw.to_vec(),
-        hex::encode(raw).into_bytes(),
-        hex::encode_upper(raw).into_bytes(),
+        (raw.to_vec(), 1),
+        (hex::encode(raw).into_bytes(), 2),
+        (hex::encode_upper(raw).into_bytes(), 2),
     ];
-    out.extend(percent_variants(raw).into_iter().map(String::into_bytes));
-    out.extend(json_variants(value).into_iter().map(String::into_bytes));
+    out.extend(
+        percent_variants(raw)
+            .into_iter()
+            .map(|f| (f.into_bytes(), 3)),
+    );
+    out.extend(
+        json_variants(value)
+            .into_iter()
+            .map(|f| (f.into_bytes(), 6)),
+    );
     out
 }
 
-/// The forms of `value` the second pass looks for, each with the length
-/// of its anchor: the start of the form that spells the value's first
-/// `anchor_len` bytes. None when the value is too short to be cut short.
-fn anchored_variants(value: &str) -> Vec<(Vec<u8>, usize)> {
+/// A form of a value as the second pass looks for it.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Anchored {
+    /// The start of the form that spells the value's first `anchor_len`
+    /// bytes.
+    anchor: Vec<u8>,
+    /// How far a span from it may reach: the most a form of its kind could
+    /// take for a value of this length.
+    cap: usize,
+    /// The value holds a stop byte, so nothing but the cap or a label ends
+    /// a span (`STOPS`).
+    unstoppable: bool,
+}
+
+/// The forms of `value` the second pass looks for. None when the value is
+/// too short to be cut short. Everything but the anchors depends only on
+/// the value's length and on one bit, whether it holds a stop byte, so a
+/// span tells nothing more about the rest of the value.
+fn anchored_variants(value: &str) -> Vec<Anchored> {
     let Some(len) = anchor_len(value) else {
         return Vec::new();
     };
     let raw = value.as_bytes();
-    let mut out: Vec<(Vec<u8>, usize)> = text_variants(value)
+    let unstoppable = raw.iter().any(|&b| has(&STOPS, b));
+    let mut out: Vec<Anchored> = text_variants(value)
         .into_iter()
         .zip(text_variants(&value[..len]))
-        .map(|(form, start)| {
+        .map(|((form, per_byte), (start, _))| {
             debug_assert!(form.starts_with(&start));
-            (form, start.len())
+            Anchored {
+                anchor: start,
+                cap: per_byte * raw.len(),
+                unstoppable,
+            }
         })
         .collect();
     for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
         for offset in 0..3 {
             if let Some(form) = base64_core(engine, raw, offset) {
-                // The fewest characters that take in all of those bytes.
+                // The characters those bytes alone decide: the next one
+                // would carry bits of the byte after them.
                 let first = (offset * 8).div_ceil(6);
-                let anchor = ((offset + len) * 8).div_ceil(6) - first;
-                out.push((form, anchor));
+                let anchor = (offset + len) * 8 / 6 - first;
+                // A base64 form's length depends only on the value's.
+                out.push(Anchored {
+                    anchor: form[..anchor].to_vec(),
+                    cap: form.len(),
+                    unstoppable,
+                });
             }
         }
     }
-    out.retain(|(form, anchor)| *anchor < form.len());
     out.sort();
     out.dedup();
     out
