@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 use std::io::{Read, Write};
 use tempfile::TempDir;
 
+mod copy;
+
 const ROLE: &str = "KV_LAUNDER_ROLE";
 const MODE: &str = "KV_LAUNDER_MODE";
 const VICTIM: &str = "KV_LAUNDER_VICTIM";
@@ -161,17 +163,11 @@ fn daemon_ready(home: &Path) -> bool {
     home.join("run").join("agent.sock").exists() && endpoint(home).exists()
 }
 
-/// The copy of this test binary the program runs, made once.
+/// The copy of this test binary the program runs, made once per test
+/// process.
 fn program() -> &'static Path {
-    static COPY: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-    &COPY
-        .get_or_init(|| {
-            let bin = TempDir::new().unwrap();
-            let copy = bin.path().join("not-kv");
-            std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
-            (bin, copy)
-        })
-        .1
+    static COPY: OnceLock<PathBuf> = OnceLock::new();
+    COPY.get_or_init(|| copy::of_this_test("launder", "not-kv"))
 }
 
 struct Launder {
