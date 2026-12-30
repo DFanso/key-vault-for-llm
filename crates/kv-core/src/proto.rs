@@ -741,6 +741,28 @@ pub struct Approval {
     pub expires_in_secs: u64,
 }
 
+/// What a session grant from kv 2.0.3 or older covers: those daemons send
+/// no `session_scope`.
+pub const OLDER_DAEMON_SCOPE: &str = "any use of the handle (older kv daemon)";
+
+impl Approval {
+    /// What "Allow for this session" would cover, to show beside it: the
+    /// daemon's `session_scope`, or `OLDER_DAEMON_SCOPE` from a daemon that
+    /// sends none, since that is what it grants. None when the request
+    /// can't be allowed for the session.
+    pub fn grant_covers(&self) -> Option<&str> {
+        if !self.can_grant {
+            return None;
+        }
+        Some(
+            self.session_scope
+                .as_deref()
+                .filter(|scope| !scope.is_empty())
+                .unwrap_or(OLDER_DAEMON_SCOPE),
+        )
+    }
+}
+
 /// A partial policy update: only the fields that are `Some` change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyPatch {

@@ -23,8 +23,9 @@ asked for:
   handle's `grant_ttl` (15 minutes unless set with `kv policy --grant-ttl`).
   The request says what that covers (`s covers GET requests to
   https://api.github.com`):
-  - `http_request`: the same method to the same host, on any path. Allowing
-    a `GET` never allows a `DELETE`, or a request to another host.
+  - `http_request`: the same method to the same origin (scheme, host and
+    port), on any path. Allowing a `GET` never allows a `DELETE`, or a
+    request to another host or port.
   - `exec`: the same command, program and arguments exactly, in the same
     working directory.
   - `db_query`: any query with the handle. `db_connect`: new connection
@@ -33,10 +34,15 @@ asked for:
   Anything else asks again, and so does a request with a method-override
   header such as `X-HTTP-Method-Override`. A method is not a read/write line
   for every API: on an RPC-style API (Stripe, Slack, GraphQL) a `POST` grant
-  covers every write to that host, and a few APIs change things on `GET`. An
+  covers every write to that host. Some APIs change things on `GET`: Slack's
+  Web API and the Telegram Bot API take any method as a `GET`, so a `GET`
+  grant there covers writes too. An
   exact command doesn't fix what it runs either: an agent that can edit files
   in that directory can change what `make deploy` does. When in doubt, allow
   once.
+
+  A kv daemon from 2.0.3 or older doesn't scope session grants: `s` there
+  covers any use of the handle, and a newer kv tui or tray says so.
 - `d` deny
 - `D` deny, and set the handles to `--mode deny`
 

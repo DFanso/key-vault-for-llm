@@ -95,7 +95,7 @@ pub fn card(state: &WindowState, approval: &Approval) -> Card {
         (Verdict::Deny, "Deny".to_owned()),
     ];
     if approval.can_grant {
-        if let Some(scope) = approval.session_scope.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(scope) = approval.grant_covers() {
             facts.push((
                 KvIcon::Clock,
                 format!("Allow for this session covers {}", printable(scope, CUT)),

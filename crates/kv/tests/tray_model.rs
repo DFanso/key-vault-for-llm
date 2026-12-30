@@ -29,7 +29,7 @@ fn approval(id: u64, can_grant: bool) -> Approval {
         headers: None,
         body: None,
         can_grant,
-        session_scope: None,
+        session_scope: can_grant.then(|| "GET requests to https://openrouter.ai".into()),
         expires_in_secs: 42,
     }
 }
@@ -225,6 +225,7 @@ fn each_waiting_request_has_its_answers() {
         labels(items),
         [
             "(GET https://openrouter.ai/api/v1/models?page=7)",
+            "(Allow for this session covers GET requests to https://openrouter.ai)",
             "(Expires in 42s)",
             "--",
             "Allow once",
@@ -563,12 +564,50 @@ fn a_request_menu_shows_header_names_and_the_body() {
         panic!("{:?}", model.menu[0]);
     };
     assert_eq!(
-        labels(&items[..4]),
+        labels(&items[..5]),
         [
             "(GET https://openrouter.ai/api/v1/models?page=7)",
             "(headers Content-Type, X-Title)",
             "(body 15 bytes: {\"model\": \"x\"})",
+            "(Allow for this session covers GET requests to https://openrouter.ai)",
             "(Expires in 42s)",
         ]
+    );
+}
+
+#[test]
+fn a_long_session_scope_is_cut_in_the_middle() {
+    let mut long = approval(7, true);
+    let host = format!("https://{}.example.com:8443", "a".repeat(80));
+    long.session_scope = Some(format!("POST requests to {host}"));
+    let overview = overview(vec![long]);
+    let model = Model::new(view(Some(&overview.status), Some(&overview)));
+    let Item::Submenu { items, .. } = &model.menu[0] else {
+        panic!("{:?}", model.menu[0]);
+    };
+    let Item::Text(line) = &items[1] else {
+        panic!("{:?}", items[1]);
+    };
+    assert_eq!(line.chars().count(), 100, "{line}");
+    assert!(
+        line.starts_with("Allow for this session covers POST"),
+        "{line}"
+    );
+    assert!(line.ends_with("a.example.com:8443"), "{line}");
+    assert!(line.contains('…'), "{line}");
+}
+
+#[test]
+fn a_request_from_an_older_daemon_says_the_grant_covers_the_handle() {
+    let mut older = approval(7, true);
+    older.session_scope = None;
+    let overview = overview(vec![older]);
+    let model = Model::new(view(Some(&overview.status), Some(&overview)));
+    let Item::Submenu { items, .. } = &model.menu[0] else {
+        panic!("{:?}", model.menu[0]);
+    };
+    assert_eq!(
+        labels(&items[1..2]),
+        ["(Allow for this session covers any use of the handle (older kv daemon))"]
     );
 }
