@@ -9,21 +9,25 @@ use std::time::{Duration, SystemTime};
 /// How old a copy left by an earlier run must be before it is removed.
 const STALE: Duration = Duration::from_secs(60 * 60);
 
-/// Copies this test binary to `<CARGO_TARGET_TMPDIR>/<kind>/<pid>/<name>`
-/// and returns the copy's path.
+/// Copies this test binary to `<CARGO_TARGET_TMPDIR>/<kind>/run-*/<name>`,
+/// in a folder with a name of its own, and returns the copy's path.
 ///
 /// Callers keep it for the life of the test process, so nothing removes it
 /// when the process ends. It goes under Cargo's per-target temporary
 /// directory (removed by `cargo clean`), not the system one, and each call
 /// first removes copies of `kind` older than an hour, which no test run is
-/// still using. So copies don't pile up however often the tests run.
+/// still using. So at most an hour's worth of copies is kept.
 pub fn of_this_test(kind: &str, name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(kind);
     std::fs::create_dir_all(&dir).unwrap();
     remove_stale(&dir);
-    let run = dir.join(std::process::id().to_string());
-    let _ = std::fs::remove_dir_all(&run);
-    std::fs::create_dir(&run).unwrap();
+    // A fresh name rather than the process id: Windows reuses ids soon,
+    // and an earlier run's copy may still be running.
+    let run = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&dir)
+        .unwrap()
+        .keep();
     let copy = run.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
     copy
