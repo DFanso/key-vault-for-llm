@@ -1,8 +1,17 @@
 //! Replaces secret values, and common encodings of them, in tool output.
+//!
+//! Two passes. The first replaces every whole value and every encoding of
+//! it. The second replaces what is left of a value that was cut short: a
+//! start of a value, or of one of its encodings, at least
+//! [`MIN_FRAGMENT_LEN`] bytes and a quarter of it long, that stops where
+//! the text stops looking like a token (an ellipsis, a quote, a space, the
+//! end of the output). A traceback or a log line that shows only the first
+//! part of a token is caught that way. Only starts are: a value's last part
+//! on its own, or a piece from its middle, still gets through.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, Input, MatchKind};
 use base64::Engine;
 use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -13,6 +22,12 @@ use crate::crypto::fill_random;
 /// Values shorter than this many characters are not scrubbed; they would
 /// match ordinary text.
 pub const MIN_SECRET_LEN: usize = 8;
+
+/// The shortest start of a value, in bytes, that is scrubbed on its own
+/// when the rest of the value is missing. Each form of a value also needs a
+/// quarter of its length shown, so a long value, such as a private key,
+/// is not caught by its first line, which other keys share.
+pub const MIN_FRAGMENT_LEN: usize = 12;
 
 /// `encodeURIComponent`-style: leaves `-_.~` alone.
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -43,13 +58,22 @@ const URI: &AsciiSet = &PATH_SEGMENT
     .remove(b'#');
 
 pub struct Scrubber {
-    matcher: Option<AhoCorasick>,
-    /// `replacements[i]` replaces pattern `i`.
+    /// Every whole value and encoding of one.
+    whole: Patterns,
+    /// `replacements[i]` replaces `whole`'s pattern `i`.
     replacements: Vec<Vec<u8>>,
+    /// What is left of values cut short.
+    fragments: Fragments,
+}
+
+/// An automaton over some patterns, and what a stream must hold back so
+/// that a pattern split across chunks is still found.
+struct Patterns {
+    matcher: Option<AhoCorasick>,
     max_pattern_len: usize,
     /// A hash of every proper prefix of every pattern, in ASCII lowercase,
     /// with its length: the tails a stream must hold back, because more
-    /// input could complete a secret. Hashes rather than the prefixes
+    /// input could complete a pattern. Hashes rather than the prefixes
     /// themselves keep this linear in the patterns' length; keeping every
     /// prefix took gigabytes for a few long values. Two strings that share
     /// a hash only make a stream hold back more than it had to, never less.
@@ -57,6 +81,22 @@ pub struct Scrubber {
     /// The base of the prefix hash, random per scrubber, so text chosen to
     /// collide with a secret's prefixes does not know it.
     base: u64,
+}
+
+/// The second pass. Each pattern is an anchor: the first
+/// [`MIN_FRAGMENT_LEN`] bytes of one or more forms of values (ASCII case
+/// aside, they start alike). Where one matches, the text is compared with
+/// the rest of each of those forms, so a form that starts like another is
+/// never passed over. Anchors all have the same length, so at most one
+/// matches at a place.
+struct Fragments {
+    anchors: Patterns,
+    /// `forms[i]`: for anchor `i`, the forms it starts, as indexes into
+    /// `variants`.
+    forms: Vec<Vec<usize>>,
+    /// A form, and the index into `labels` of what replaces it.
+    variants: Vec<(Vec<u8>, usize)>,
+    labels: Vec<Vec<u8>>,
 }
 
 /// The prime the prefix hash works modulo: 2^61 - 1.
@@ -101,6 +141,12 @@ fn random_base() -> u64 {
 /// so this keeps it near 110 MB and half a second at worst. Ordinary
 /// tokens cost about 8 per byte, so this is about 256 KiB of them; values
 /// full of punctuation, whose percent-encodings are long, cost about 55.
+///
+/// The second pass's anchors are not counted, so that a vault that fit
+/// before still does: they are 12 bytes for each form of a value. At the
+/// limit they add about a quarter to the memory and build time for a vault
+/// of 32-character tokens, two thirds for one made only of 13-character
+/// tokens (the worst case), and next to nothing for long values.
 pub const MAX_TOTAL_COST: usize = 2 * 1024 * 1024;
 
 /// What scrubbing `value` costs: the bytes of every encoding of it the
@@ -113,25 +159,17 @@ pub fn cost(value: &str) -> usize {
     variants(value).iter().map(Vec::len).sum()
 }
 
-impl Scrubber {
-    /// `secrets` yields `(handle, value)` pairs. Matches become `[kv:<handle>]`.
-    pub fn new<'a>(secrets: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        let mut patterns = Vec::new();
-        let mut replacements = Vec::new();
-        for (handle, value) in secrets {
-            if value.chars().count() < MIN_SECRET_LEN {
-                continue;
-            }
-            let replacement = format!("[kv:{handle}]").into_bytes();
-            for pattern in variants(value) {
-                patterns.push(pattern);
-                replacements.push(replacement.clone());
-            }
-        }
+/// How long a start of `form` must be to be scrubbed on its own.
+fn fragment_len(form: &[u8]) -> usize {
+    MIN_FRAGMENT_LEN.max(form.len().div_ceil(4))
+}
+
+impl Patterns {
+    fn new(patterns: &[Vec<u8>]) -> Self {
         let max_pattern_len = patterns.iter().map(Vec::len).max().unwrap_or(0);
         let base = random_base();
         let mut prefixes = HashSet::new();
-        for pattern in &patterns {
+        for pattern in patterns {
             let mut hash = 0;
             for (len, &byte) in pattern.iter().enumerate().take(pattern.len() - 1) {
                 hash = add_mod(mul_mod(hash, base), digit(byte));
@@ -148,47 +186,18 @@ impl Scrubber {
                 // Host names are case-insensitive, and a secret in another
                 // case is still a secret.
                 .ascii_case_insensitive(true)
-                .build(&patterns)
+                .build(patterns)
                 .expect("scrub patterns build into an automaton")
         });
         Self {
             matcher,
-            replacements,
             max_pattern_len,
             prefixes,
             base,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.matcher.is_none()
-    }
-
-    pub fn scrub(&self, input: &[u8]) -> Vec<u8> {
-        match &self.matcher {
-            Some(ac) => ac.replace_all_bytes(input, &self.replacements),
-            None => input.to_vec(),
-        }
-    }
-
-    pub fn stream(&self) -> StreamScrubber<'_> {
-        StreamScrubber {
-            scrubber: self,
-            pending: Vec::new(),
-        }
-    }
-
-    /// A stream that starts with `pending`, the bytes another stream held
-    /// back (`StreamScrubber::into_pending`), so a long-running stream can
-    /// move to a scrubber with newer secrets without losing them.
-    pub fn resume(&self, pending: Vec<u8>) -> StreamScrubber<'_> {
-        StreamScrubber {
-            scrubber: self,
-            pending,
-        }
-    }
-
-    /// Where the tail that could still grow into a secret starts: the
+    /// Where the tail that could still grow into a pattern starts: the
     /// longest suffix of `pending` that is a proper prefix of a pattern, or
     /// `pending.len()` when none is.
     fn held_from(&self, pending: &[u8]) -> usize {
@@ -209,21 +218,244 @@ impl Scrubber {
         }
         pending.len() - held
     }
+
+    /// Bytes of memory the automaton takes.
+    fn memory_usage(&self) -> usize {
+        self.matcher.as_ref().map_or(0, AhoCorasick::memory_usage)
+    }
+}
+
+/// What the second pass makes of one anchor match.
+enum Fragment {
+    /// The bytes up to `end` are what is left of a value: replace them.
+    Cut { end: usize, label: usize },
+    /// The text goes on like a token, or is not a start of a value.
+    No,
+    /// More input could change the answer.
+    Undecided,
+}
+
+impl Fragments {
+    fn new(all: Vec<(Vec<u8>, usize)>, labels: Vec<Vec<u8>>) -> Self {
+        let mut by_anchor: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut anchors = Vec::new();
+        let mut forms: Vec<Vec<usize>> = Vec::new();
+        // Only forms long enough to be cut short and still shown in part.
+        let variants: Vec<_> = all
+            .into_iter()
+            .filter(|(form, _)| form.len() > fragment_len(form))
+            .collect();
+        for (index, (form, _)) in variants.iter().enumerate() {
+            let anchor = form[..MIN_FRAGMENT_LEN].to_ascii_lowercase();
+            let id = *by_anchor.entry(anchor.clone()).or_insert_with(|| {
+                anchors.push(anchor);
+                forms.push(Vec::new());
+                forms.len() - 1
+            });
+            forms[id].push(index);
+        }
+        Self {
+            anchors: Patterns::new(&anchors),
+            forms,
+            variants,
+            labels,
+        }
+    }
+
+    /// Decides the anchor match `anchor` at `start` in `input`. With `eof`,
+    /// nothing comes after `input`.
+    fn decide(&self, input: &[u8], start: usize, anchor: usize, eof: bool) -> Fragment {
+        let mut best: Option<(usize, usize)> = None;
+        for &index in &self.forms[anchor] {
+            let (form, label) = &self.variants[index];
+            let mut len = 0;
+            while len < form.len()
+                && start + len < input.len()
+                && input[start + len].eq_ignore_ascii_case(&form[len])
+            {
+                len += 1;
+            }
+            if len == form.len() {
+                // The whole form: the first pass leaves none, but if one
+                // is here it goes whatever follows.
+                best = Some((start + len, *label));
+                break;
+            }
+            if start + len == input.len() && !eof {
+                return Fragment::Undecided;
+            }
+            // Never cut inside a character: back up to where one starts.
+            while len > 0 && is_continuation(form[len]) {
+                len -= 1;
+            }
+            if len < fragment_len(form) {
+                continue;
+            }
+            match ends_token(input, start + len, eof) {
+                None => return Fragment::Undecided,
+                Some(false) => continue,
+                Some(true) => {}
+            }
+            if best.is_none_or(|(end, _)| start + len > end) {
+                best = Some((start + len, *label));
+            }
+        }
+        match best {
+            Some((end, label)) => Fragment::Cut { end, label },
+            None => Fragment::No,
+        }
+    }
+
+    /// Replaces what is left of values cut short in `input`, deciding only
+    /// what can be decided: up to `cut`, and with `eof` everything. Returns
+    /// the output and how many bytes of `input` it accounts for.
+    fn scan(&self, input: &[u8], cut: usize, eof: bool) -> (Vec<u8>, usize) {
+        let Some(ac) = &self.anchors.matcher else {
+            return (input[..cut].to_vec(), cut);
+        };
+        let mut out = Vec::new();
+        let mut last = 0;
+        let mut from = 0;
+        while from < input.len() {
+            let Some(m) = ac.find(Input::new(input).span(from..input.len())) else {
+                break;
+            };
+            if m.start() >= cut {
+                break;
+            }
+            match self.decide(input, m.start(), m.pattern().as_usize(), eof) {
+                Fragment::Cut { end, label } => {
+                    out.extend_from_slice(&input[last..m.start()]);
+                    out.extend_from_slice(&self.labels[label]);
+                    last = end;
+                    from = end;
+                }
+                // A rejected anchor must not hide a match that starts
+                // inside it.
+                Fragment::No => from = m.start() + 1,
+                Fragment::Undecided => {
+                    out.extend_from_slice(&input[last..m.start()]);
+                    return (out, m.start());
+                }
+            }
+        }
+        let emit_to = cut.max(last);
+        out.extend_from_slice(&input[last..emit_to]);
+        (out, emit_to)
+    }
+
+    fn scrub(&self, input: &[u8]) -> Vec<u8> {
+        self.scan(input, input.len(), true).0
+    }
+}
+
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+/// Whether the text at `at` stops looking like a token, so that what comes
+/// before can be a value cut short: the end of the text, or a character
+/// that is not a letter or digit. `None` while that character has not
+/// fully arrived.
+fn ends_token(input: &[u8], at: usize, eof: bool) -> Option<bool> {
+    let Some(&first) = input.get(at) else {
+        return eof.then_some(true);
+    };
+    let width = match first {
+        0x00..=0x7F => return Some(!first.is_ascii_alphanumeric()),
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => return Some(true),
+    };
+    let Some(bytes) = input.get(at..at + width) else {
+        // Cut off by the end of the text, so not a letter in it.
+        return eof.then_some(true);
+    };
+    Some(match std::str::from_utf8(bytes) {
+        Ok(s) => !s.chars().all(char::is_alphanumeric),
+        Err(_) => true,
+    })
+}
+
+impl Scrubber {
+    /// `secrets` yields `(handle, value)` pairs. Matches become `[kv:<handle>]`.
+    pub fn new<'a>(secrets: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut patterns = Vec::new();
+        let mut replacements = Vec::new();
+        let mut forms = Vec::new();
+        let mut labels = Vec::new();
+        for (handle, value) in secrets {
+            if value.chars().count() < MIN_SECRET_LEN {
+                continue;
+            }
+            let replacement = format!("[kv:{handle}]").into_bytes();
+            labels.push(replacement.clone());
+            for pattern in variants(value) {
+                forms.push((pattern.clone(), labels.len() - 1));
+                patterns.push(pattern);
+                replacements.push(replacement.clone());
+            }
+        }
+        Self {
+            whole: Patterns::new(&patterns),
+            replacements,
+            fragments: Fragments::new(forms, labels),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.whole.matcher.is_none()
+    }
+
+    pub fn scrub(&self, input: &[u8]) -> Vec<u8> {
+        match &self.whole.matcher {
+            Some(ac) => self
+                .fragments
+                .scrub(&ac.replace_all_bytes(input, &self.replacements)),
+            None => input.to_vec(),
+        }
+    }
+
+    /// Bytes of memory the scrubber's automatons take.
+    pub fn memory_usage(&self) -> usize {
+        self.whole.memory_usage() + self.fragments.anchors.memory_usage()
+    }
+
+    pub fn stream(&self) -> StreamScrubber<'_> {
+        self.resume(Vec::new())
+    }
+
+    /// A stream that starts with `pending`, the bytes another stream held
+    /// back (`StreamScrubber::into_pending`), so a long-running stream can
+    /// move to a scrubber with newer secrets without losing them.
+    pub fn resume(&self, pending: Vec<u8>) -> StreamScrubber<'_> {
+        StreamScrubber {
+            scrubber: self,
+            pending,
+            fragment_pending: Vec::new(),
+        }
+    }
 }
 
 /// Scrubs output that arrives in chunks. Holds back only a tail that could
-/// still grow into a secret, so a secret split across chunks is caught and
-/// everything else goes out at once. The concatenated output equals
-/// `Scrubber::scrub` on the whole input.
+/// still grow into a secret, or that could be what is left of one, so a
+/// secret split across chunks is caught and everything else goes out at
+/// once. The concatenated output equals `Scrubber::scrub` on the whole
+/// input.
 pub struct StreamScrubber<'s> {
     scrubber: &'s Scrubber,
+    /// Held back by the first pass, not yet scrubbed.
     pending: Vec<u8>,
+    /// Through the first pass, held back by the second.
+    fragment_pending: Vec<u8>,
 }
 
 impl StreamScrubber<'_> {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let Some(ac) = &self.scrubber.matcher else {
-            let mut out = std::mem::take(&mut self.pending);
+        let Some(ac) = &self.scrubber.whole.matcher else {
+            let mut out = std::mem::take(&mut self.fragment_pending);
+            out.append(&mut self.pending);
             out.extend_from_slice(chunk);
             return out;
         };
@@ -231,30 +463,48 @@ impl StreamScrubber<'_> {
         // A match starting before `cut` lies entirely inside `pending` and
         // cannot grow into a longer one: that would make the bytes from its
         // start a proper prefix of a pattern, and so part of the held tail.
-        let cut = self.scrubber.held_from(&self.pending);
-        let mut out = Vec::new();
+        let cut = self.scrubber.whole.held_from(&self.pending);
+        let mut whole = Vec::new();
         let mut last = 0;
         for m in ac.find_iter(&self.pending) {
             if m.start() >= cut {
                 break;
             }
-            out.extend_from_slice(&self.pending[last..m.start()]);
-            out.extend_from_slice(&self.scrubber.replacements[m.pattern().as_usize()]);
+            whole.extend_from_slice(&self.pending[last..m.start()]);
+            whole.extend_from_slice(&self.scrubber.replacements[m.pattern().as_usize()]);
             last = m.end();
         }
         let emit_to = cut.max(last);
-        out.extend_from_slice(&self.pending[last..emit_to]);
+        whole.extend_from_slice(&self.pending[last..emit_to]);
         self.pending.drain(..emit_to);
+        self.push_fragments(&whole)
+    }
+
+    /// Feeds the first pass's output to the second.
+    fn push_fragments(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let fragments = &self.scrubber.fragments;
+        self.fragment_pending.extend_from_slice(chunk);
+        let cut = fragments.anchors.held_from(&self.fragment_pending);
+        let (out, used) = fragments.scan(&self.fragment_pending, cut, false);
+        self.fragment_pending.drain(..used);
         out
     }
 
-    pub fn finish(self) -> Vec<u8> {
-        self.scrubber.scrub(&self.pending)
+    pub fn finish(mut self) -> Vec<u8> {
+        let whole = match &self.scrubber.whole.matcher {
+            Some(ac) => ac.replace_all_bytes(&self.pending, &self.scrubber.replacements),
+            None => std::mem::take(&mut self.pending),
+        };
+        self.fragment_pending.extend_from_slice(&whole);
+        self.scrubber.fragments.scrub(&self.fragment_pending)
     }
 
-    /// The bytes held back so far, neither scrubbed nor emitted.
-    pub fn into_pending(self) -> Vec<u8> {
-        self.pending
+    /// The bytes held back so far, not yet emitted. Some may have been
+    /// through the first pass already; scrubbing them again changes nothing
+    /// the old scrubber knew about.
+    pub fn into_pending(mut self) -> Vec<u8> {
+        self.fragment_pending.append(&mut self.pending);
+        self.fragment_pending
     }
 }
 

@@ -64,7 +64,8 @@ the secret replaced by `[kv:github]` wherever it would have appeared.
   from the terminal, the menu bar or a notification. Agents can't add or
   loosen secrets, and every change to the vault asks for your passphrase.
 - **Secrets are scrubbed from everything the agent gets back,** including
-  their base64, hex, URL-encoded and JSON-escaped forms.
+  their base64, hex, URL-encoded and JSON-escaped forms, and the start of one
+  that's cut short, as in a traceback or `token=ghp_abcd1234…`.
 - **Share without pasting:** pass a secret to a colleague's vault through any
   chat, sealed so only their kv can open it.
 - **Touch ID and Windows Hello** instead of typing the passphrase.

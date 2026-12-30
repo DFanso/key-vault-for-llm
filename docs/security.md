@@ -11,6 +11,14 @@ What kv does:
   `[kv:<handle>]`, and every command that changes the vault asks for the
   passphrase (or Touch ID or Windows Hello), or runs inside an unlocked
   `kv tui`.
+- Secrets are replaced in everything the agent gets back: responses,
+  program output, database results. So are their base64, hex, URL-encoded
+  and JSON-escaped forms, in either letter case, and the start of a secret,
+  or of one of those forms, that is cut short. A start counts when it is at
+  least 12 bytes and a quarter of that form long, and the text stops there
+  (an ellipsis, a quote, a space or the end of the output). Values shorter
+  than 8 characters are not scrubbed, nor is the end of a secret or a piece
+  from its middle on its own, nor a value written some other way.
 - The vault file is encrypted with XChaCha20-Poly1305 under a key derived
   from your passphrase with Argon2id. While unlocked, the daemon holds the
   key in memory it locks against swapping (best effort) and keeps out of core

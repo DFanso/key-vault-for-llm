@@ -124,9 +124,102 @@ fn ignores_values_shorter_than_eight_characters() {
 }
 
 #[test]
-fn leaves_partial_matches_alone() {
+fn leaves_a_start_shorter_than_the_minimum_alone() {
     let s = Scrubber::new([("openrouter", KEY)]);
-    assert_eq!(scrub(&s, "sk-or-v1-0123"), "sk-or-v1-0123");
+    // 11 bytes: under `MIN_FRAGMENT_LEN`.
+    assert_eq!(scrub(&s, "sk-or-v1-01…"), "sk-or-v1-01…");
+}
+
+#[test]
+fn a_secret_cut_short_is_scrubbed() {
+    let s = Scrubber::new([("openrouter", KEY)]);
+    for (input, expected) in [
+        ("token=sk-or-v1-0123…", "token=[kv:openrouter]…"),
+        ("token=sk-or-v1-0123...", "token=[kv:openrouter]..."),
+        (
+            "{'token': 'sk-or-v1-01234567'}",
+            "{'token': '[kv:openrouter]'}",
+        ),
+        ("\"sk-or-v1-0123\"", "\"[kv:openrouter]\""),
+        ("sk-or-v1-0123456789 rest", "[kv:openrouter] rest"),
+        ("sk-or-v1-0123****", "[kv:openrouter]****"),
+        ("ends with sk-or-v1-0123", "ends with [kv:openrouter]"),
+    ] {
+        assert_eq!(scrub(&s, input), expected, "{input}");
+    }
+}
+
+#[test]
+fn a_value_that_shares_the_start_and_goes_on_is_left_alone() {
+    let s = Scrubber::new([("openrouter", KEY)]);
+    // Another token: it agrees for 13 bytes, then keeps going.
+    let other = "sk-or-v1-0123zzzzzzzzzzzz";
+    assert_eq!(scrub(&s, other), other);
+}
+
+#[test]
+fn a_long_value_needs_a_quarter_of_it_shown() {
+    let value: String = (0..400)
+        .map(|i| (b'a' + (i * 7 % 26) as u8) as char)
+        .collect();
+    let s = Scrubber::new([("blob", value.as_str())]);
+    let short = format!("{}…", &value[..90]);
+    assert_eq!(scrub(&s, &short), short);
+    assert_eq!(scrub(&s, &format!("{}…", &value[..100])), "[kv:blob]…");
+}
+
+#[test]
+fn an_encoded_secret_cut_short_is_scrubbed() {
+    let s = Scrubber::new([("openrouter", KEY)]);
+    let hex = hex::encode(KEY);
+    assert_eq!(scrub(&s, &format!("{}…", &hex[..20])), "[kv:openrouter]…");
+    let b64 = STANDARD.encode(KEY);
+    assert_eq!(
+        scrub(&s, &format!("{} more", &b64[..20])),
+        "[kv:openrouter] more"
+    );
+}
+
+#[test]
+fn a_unicode_secret_cut_short_is_scrubbed_on_a_character_boundary() {
+    let s = Scrubber::new([("pw", "pässwörd-sëcret-0123")]);
+    assert_eq!(scrub(&s, "pw: pässwörd-s…"), "pw: [kv:pw]…");
+    // A different letter after the shared start: not this secret cut short.
+    assert_eq!(scrub(&s, "pässwörd-sècret"), "pässwörd-sècret");
+}
+
+#[test]
+fn a_secret_cut_short_and_split_at_every_position_is_still_caught() {
+    let s = Scrubber::new([("openrouter", KEY)]);
+    let input = "a sk-or-v1-0123… b sk-or-v1-0123zzzz c sk-or-v1-0123";
+    let bytes = input.as_bytes();
+    let whole = s.scrub(bytes);
+    assert_eq!(
+        String::from_utf8(whole.clone()).unwrap(),
+        "a [kv:openrouter]… b sk-or-v1-0123zzzz c [kv:openrouter]"
+    );
+    for cut in 0..=bytes.len() {
+        let mut stream = s.stream();
+        let mut out = stream.push(&bytes[..cut]);
+        out.extend(stream.push(&bytes[cut..]));
+        out.extend(stream.finish());
+        assert_eq!(out, whole, "cut at {cut}");
+    }
+}
+
+#[test]
+fn a_long_value_cut_short_builds_and_scrubs_quickly() {
+    let value: String = (0..4096).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let start = Instant::now();
+    let s = Scrubber::new([("blob", value.as_str())]);
+    let input = format!("{}\n", &value[..2000]);
+    assert_eq!(scrub(&s, &input), "[kv:blob]\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(s.memory_usage() < 4 * 1024 * 1024, "{}", s.memory_usage());
 }
 
 #[test]
@@ -313,6 +406,63 @@ proptest! {
         }
         streamed.extend(stream.finish());
         prop_assert_eq!(streamed, s.scrub(input.as_bytes()));
+    }
+
+    #[test]
+    fn stream_output_equals_one_shot_output_with_secrets_cut_short(
+        secret in "[a-zA-Z0-9!@#$%^&*()_+=/:\"'{}-]{8,40}",
+        pieces in prop::collection::vec(
+            (
+                0u8..10,
+                prop::collection::vec(any::<u8>(), 0..3),
+                "[ ,;\n]{0,20}",
+                any::<prop::sample::Index>(),
+                prop::sample::select(vec!["…", "...", "\"", "'", " ", "x", ""]),
+            ),
+            0..6,
+        ),
+        cuts in prop::collection::vec(any::<usize>(), 0..8),
+    ) {
+        let s = Scrubber::new([("h", secret.as_str())]);
+        let mut input = String::new();
+        for (how, prefix, noise, keep, after) in &pieces {
+            input.push_str(noise);
+            let form = encode(&secret, *how, prefix);
+            let chars: Vec<char> = form.chars().collect();
+            let kept: String = chars[..keep.index(chars.len()) + 1].iter().collect();
+            input.push_str(&kept);
+            input.push_str(after);
+        }
+        let mut stream = s.stream();
+        let mut streamed = Vec::new();
+        for chunk in chunked(input.as_bytes(), &cuts) {
+            streamed.extend(stream.push(chunk));
+        }
+        streamed.extend(stream.finish());
+        prop_assert_eq!(&streamed, &s.scrub(input.as_bytes()));
+        prop_assert!(String::from_utf8(streamed).is_ok());
+    }
+
+    #[test]
+    fn a_secret_cut_short_does_not_survive(
+        secret in "[a-zA-Z0-9_-]{13,60}",
+        keep in any::<prop::sample::Index>(),
+        after in prop::sample::select(vec!["…", "...", "\"", " ", "\n", ""]),
+        cuts in prop::collection::vec(any::<usize>(), 0..8),
+    ) {
+        let s = Scrubber::new([("h", secret.as_str())]);
+        let least = scrub::MIN_FRAGMENT_LEN.max(secret.len().div_ceil(4));
+        let shown = &secret[..least + keep.index(secret.len() - least)];
+        let input = format!("token={shown}{after}");
+        let mut stream = s.stream();
+        let mut out = Vec::new();
+        for chunk in chunked(input.as_bytes(), &cuts) {
+            out.extend(stream.push(chunk));
+        }
+        out.extend(stream.finish());
+        let out = String::from_utf8(out).unwrap();
+        prop_assert!(!out.contains(shown), "{:?} survived in {:?}", shown, out);
+        prop_assert!(out.contains("[kv:h]"), "nothing replaced in {:?}", out);
     }
 
     #[test]
