@@ -22,6 +22,8 @@ use kv_core::secret::{AuthPlacement, Secret, SecretText, SecretValue};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tempfile::TempDir;
 
+mod copy;
+
 const HOME_ENV: &str = "KV_TEST_IMPOSTOR_HOME";
 const LOG_ENV: &str = "KV_TEST_IMPOSTOR_LOG";
 const PASS: &str = "impostor-test passphrase 7f3a";
@@ -73,20 +75,11 @@ fn ready_file(log: &Path) -> PathBuf {
     log.with_extension("ready")
 }
 
-/// The copy of this test binary every impostor runs, made once. It lives
-/// until the test process ends, in a folder of its own.
+/// The copy of this test binary every impostor runs, made once per test
+/// process.
 fn impostor_program() -> &'static Path {
-    static COPY: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-    &COPY
-        .get_or_init(|| {
-            let bin = TempDir::new().unwrap();
-            let copy = bin
-                .path()
-                .join(format!("not-kv{}", std::env::consts::EXE_SUFFIX));
-            std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
-            (bin, copy)
-        })
-        .1
+    static COPY: OnceLock<PathBuf> = OnceLock::new();
+    COPY.get_or_init(|| copy::of_this_test("impostor", "not-kv"))
 }
 
 /// A running impostor at the control socket of a fresh `KV_HOME`.
