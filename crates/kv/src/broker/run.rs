@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use kv_core::policy::program_name;
 use kv_core::proto::{AgentErrorCode, AgentResponse, MAX_RUN_CHUNK, RunInput, RunOutput};
-use kv_core::scrub::Scrubber;
+use kv_core::scrub::{Pending, Scrubber};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch};
@@ -218,7 +218,7 @@ async fn pump(
     let Some(mut reader) = reader else {
         return;
     };
-    let mut held = Vec::new();
+    let mut held = Pending::default();
     let mut buffer = vec![0; MAX_RUN_CHUNK];
     loop {
         let n = match reader.read(&mut buffer).await {
